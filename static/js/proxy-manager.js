@@ -38,6 +38,7 @@ const ICONS = {
   shield: '<path d="M12 3l8 3v6c0 4-3 7-8 9-5-2-8-5-8-9V6z"/><path d="m9 12 2 2 4-4"/>',
   refresh: '<path d="M20 7v5h-5m-11 5v-5h5"/><path d="M5 10a7 7 0 0 1 12-4l3 4M4 14l3 4a7 7 0 0 0 12-4"/>',
   power: '<path d="M12 3v9m5-6a8 8 0 1 1-10 0"/>',
+  powerOff: '<path d="M12 3v6m5-3a8 8 0 0 1 2.6 10m-2.1 2.8A8 8 0 0 1 7 6M3 3l18 18"/>',
   chart: '<path d="M2 12h4l3-6 4 12 3-6h6"/>',
   clock: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
   terminal: '<rect x="3" y="5" width="18" height="14" rx="2"/><path d="m7 9 3 3-3 3m6 0h4"/>',
@@ -70,6 +71,11 @@ const ACTION_ICONS = {
 };
 const AGENT_NAMES = {claude: "Claude Code", codex: "Codex", gemini: "Gemini CLI",
   antigravity: "Antigravity CLI", "antigravity-acp": "Antigravity ACP"};
+const WINDOW_ARGUMENT_TEMPLATES = {
+  codex: "resume UUID --dangerously-bypass-approvals-and-sandbox --dangerously-bypass-hook-trust",
+  claude: "--resume UUID --dangerously-skip-permissions",
+  antigravity: "--resume UUID --dangerously-skip-permissions",
+};
 const AGENT_PROVIDERS = {claude: "Anthropic", codex: "OpenAI", gemini: "Google",
   antigravity: "Google", "antigravity-acp": "Google"};
 const AGENT_LOGOS = {claude: "claude-code", codex: "codex", gemini: "gemini",
@@ -157,7 +163,10 @@ function initTooltips() {
     hide();
     if (element.hasAttribute("data-terminal-script")) return;
     target = element;
-    (target.closest("dialog") || document.body).append(tooltip);
+    const layer = target.closest("dialog") || document.body;
+    const layers = $$(":scope > .script-windows-popup", layer).map(panel => Number(getComputedStyle(panel).zIndex) || 0);
+    tooltip.style.zIndex = String(Math.max(30, ...layers) + 1);
+    layer.append(tooltip);
     tooltip.textContent = target.dataset.tooltip;
     tooltip.hidden = false;
     if (target.getAttribute("aria-label") !== tooltip.textContent && target.textContent.trim() !== tooltip.textContent) {
@@ -217,7 +226,7 @@ function initScriptWindows() {
     const order = new Map((windowOrder[key] || []).map((id, index) => [id, index]));
     return [...rows].sort((a, b) => (order.get(a.id) ?? order.size) - (order.get(b.id) ?? order.size));
   };
-  const count = file => sessions(file).length;
+  const count = file => sessions(file).filter(row => !row.closed).length;
   const launch = control => control.closest(".script-launch");
   const controlFor = element => element.closest(".script-launch")?.querySelector("[data-terminal-script]");
   const badgeFor = control => $(".script-window-count", launch(control));
@@ -247,10 +256,12 @@ function initScriptWindows() {
     for (const control of $$("[data-terminal-script]")) {
       const badge = badgeFor(control);
       const number = count(control.dataset.id);
+      const history = sessions(control.dataset.id).length - number;
       const panel = panels.get(scriptWindowKey(control.dataset.id));
-      badge.textContent = number || "";
-      badge.hidden = !number;
-      badge.setAttribute("aria-label", t("showScriptWindows", {count: number}));
+      badge.textContent = number || (history ? "0" : "");
+      badge.hidden = !number && !history;
+      badge.classList.toggle("has-history", !number && history > 0);
+      badge.setAttribute("aria-label", history ? t("showWindowHistory", {count: number, history}) : t("showScriptWindows", {count: number}));
       badge.setAttribute("aria-pressed", !!panel?.fixed);
       control.setAttribute("aria-label", scriptRunLabel(control.dataset.id, number));
       for (const element of [control, badge]) {
@@ -371,16 +382,38 @@ function initScriptWindows() {
     }
     list.innerHTML = rows.length ? rows.map(row => {
       const id = escapeHtml(row.id);
-      const started = new Date(row.started);
-      const time = started.toLocaleTimeString(language === "zh" ? "zh-CN" : "en", {hour12: false});
-      const status = row.lastActive ? t(row.foreground ? "windowForeground" : "windowLastActive") : "";
-      const statusClass = status ? (row.foreground ? " is-active is-foreground" : " is-active is-recent") : "";
-      return `<div class="script-window-row${statusClass}" data-session-id="${id}">
-        ${rows.length > 1 ? `<button type="button" class="icon-button script-window-grip" data-order-window="${id}" draggable="true" aria-label="${escapeHtml(t("reorderAgentWindow", {name: row.alias || row.title}))}">${icon("grip")}</button>` : ""}
-        <button type="button" class="script-window-focus" data-window-id="${id}"${status ? ' aria-current="true"' : ""}>
-          <span class="script-window-label"><strong>${escapeHtml(row.title)}</strong>${row.alias ? ` <small class="script-window-alias">${escapeHtml(row.alias)}</small>` : ""}</span>
-          <span class="script-window-meta">${status ? `<b>${escapeHtml(status)}</b>` : ""}<time datetime="${started.toISOString()}">${time}</time></span>
-        </button>${state.agentWindowAliases ? `<button type="button" class="icon-button script-window-rename" data-rename-window="${id}" aria-label="${escapeHtml(t("renameAgentWindow", {name: row.alias || row.title}))}">${icon("edit")}</button>` : ""}
+      const status = t(row.closed ? "windowClosed" : row.foreground ? "windowForeground" : "windowBackground");
+      const statusClass = row.closed ? " is-closed" :
+        row.foreground ? " is-active is-foreground" : row.lastActive ? " is-active is-recent" : "";
+      const name = row.alias || row.title;
+      const argsEditable = state.agentWindowArguments &&
+        (row.canEditArguments || ["claude", "codex", "gemini", "antigravity"].includes(panel.agent));
+      const directory = row.agentCwd || row.cwd;
+      const directoryHint = row.agentCwd && row.agentCwd !== row.cwd
+        ? [t("windowAgentDirectory"), row.agentCwd, ...(row.cwd ? [t("windowShellDirectory"), row.cwd] : [])].join("\n")
+        : directory;
+      const contents = `
+          <span class="script-window-description">
+            <span class="script-window-label"><strong>${escapeHtml(row.title)}</strong>${row.alias ? ` <small class="script-window-alias">${escapeHtml(row.alias)}</small>` : ""}</span>
+            ${directory ? `<small class="script-window-directory"${tooltipAttributes(directoryHint)}>${escapeHtml(directory)}</small>` : ""}
+            ${row.arguments ? `<code class="script-window-arguments"${tooltipAttributes(row.arguments)}>${escapeHtml(row.arguments)}</code>` : ""}
+          </span>`;
+      const open = `<button type="button" class="icon-button script-window-open" data-open-window="${id}" aria-label="${escapeHtml(t("openAgentWindowNamed", {name}))}"${tooltipAttributes(t("openAgentWindow"))}>${icon("power")}</button>`;
+      const terminate = `<button type="button" class="icon-button script-window-terminate" data-terminate-window="${id}" aria-label="${escapeHtml(t("closeAgentWindowNamed", {name}))}"${tooltipAttributes(t("closeAgentWindow"))}>${icon("powerOff")}</button>`;
+      return `<div class="script-window-row${statusClass}" data-window-record-id="${id}">
+        ${rows.length > 1 ? `<button type="button" class="icon-button script-window-grip" data-order-window="${id}" draggable="true" aria-label="${escapeHtml(t("reorderAgentWindow", {name}))}">${icon("grip")}</button>` : ""}
+        ${row.closed
+          ? `<div class="script-window-info">${contents}</div>`
+          : `<button type="button" class="script-window-focus" data-window-id="${id}"${row.lastActive ? ' aria-current="true"' : ""}>${contents}</button>`}
+        <div class="script-window-actions">
+          <span class="script-window-status">${escapeHtml(status)}</span>
+          <div class="script-window-buttons">
+            ${row.closed ? open : state.agentWindowRecovery ? terminate : ""}
+            ${state.agentWindowAliases ? `<button type="button" class="icon-button script-window-rename" data-rename-window="${id}" aria-label="${escapeHtml(t("renameAgentWindow", {name}))}"${tooltipAttributes(t("renameAgentWindow", {name}))}>${icon("edit")}</button>` : ""}
+            ${argsEditable ? `<button type="button" class="icon-button script-window-rename${row.arguments ? " has-arguments" : ""}" data-edit-window-args="${id}" aria-label="${escapeHtml(t("editAgentWindowArguments"))}"${tooltipAttributes(t("editAgentWindowArguments"))}>${icon("terminal")}</button>` : ""}
+            ${state.agentWindowArguments ? `<button type="button" class="icon-button script-window-terminate" data-forget-window="${id}" aria-label="${escapeHtml(t("forgetAgentWindow"))}"${tooltipAttributes(t("forgetAgentWindow"))}>${icon("trash")}</button>` : ""}
+          </div>
+        </div>
       </div>`;
     }).join("") : `<p class="script-window-empty">${escapeHtml(t("noOpenScriptWindows"))}</p>`;
     list.scrollTop = scroll;
@@ -402,12 +435,17 @@ function initScriptWindows() {
     $(".script-window-path", element).textContent = scriptAbsolutePath(file);
     const list = $(".script-windows-list", element);
     const editor = $(".script-window-editor", element);
+    const newButton = $("[data-new-window]", element);
     const pinButton = $("[data-pin-window-panel]", element);
     const closeButton = $("[data-close-window-panel]", element);
     const header = $(".script-windows-header", element);
     const panel = {key: scriptWindowKey(file), file, agent, element, list, editor, pinButton, closeButton, ...options};
     pinButton.innerHTML = icon("pin");
     closeButton.innerHTML = icon("close");
+    newButton.innerHTML = icon("plus");
+    newButton.dataset.tooltip = t("newAgentWindow");
+    newButton.setAttribute("aria-label", t("newAgentWindow"));
+    newButton.classList.toggle("hidden", !state.agentWindowRecovery);
     pinButton.setAttribute("aria-label", t("pinScriptWindowPanel"));
     closeButton.setAttribute("aria-label", t("closeScriptWindowPanel"));
     pinButton.setAttribute("aria-pressed", !!panel.fixed);
@@ -419,8 +457,10 @@ function initScriptWindows() {
     parent.append(element);
 
     function finishEditing() {
-      const button = $$("[data-rename-window]", list).find(item => item.dataset.renameWindow === panel.editing);
+      const key = panel.editArguments ? "editWindowArgs" : "renameWindow";
+      const button = $$("button", list).find(item => item.dataset[key] === panel.editing);
       panel.editing = null;
+      panel.pendingEdit = null;
       editor.classList.add("hidden");
       (button || closeButton).focus({preventScroll: true});
       place(panel);
@@ -437,6 +477,14 @@ function initScriptWindows() {
     });
     pinButton.addEventListener("click", () => pin(panel));
     closeButton.addEventListener("click", () => close(panel, true));
+    newButton.addEventListener("click", async () => {
+      newButton.disabled = true;
+      try {
+        const result = await request("agent-script", {operation: "run", file});
+        if (result.managed === false) toast(t("agentWindowUnmanaged"));
+      } catch (error) { toast(errorText(error), true); }
+      finally { newButton.disabled = false; }
+    });
     header.addEventListener("pointerdown", event => {
       if (event.button !== 0 || event.target.closest("button")) return;
       drag = {panel, pointer: event.pointerId, x: event.clientX, y: event.clientY, bounds: element.getBoundingClientRect()};
@@ -468,15 +516,26 @@ function initScriptWindows() {
     editor.addEventListener("submit", async event => {
       event.preventDefault();
       const id = panel.editing;
+      const edit = panel.pendingEdit;
       const submit = $('button[type="submit"]', editor);
       if (!id || submit.disabled) return;
+      if (panel.argumentTemplate && /^(?:resume|--resume)\s+UUID(?:\s|$)/.test(aliasInput.value.trimStart())) {
+        aliasError.textContent = t("agentWindowReplaceUUID");
+        const index = aliasInput.value.indexOf("UUID");
+        aliasInput.focus();
+        aliasInput.setSelectionRange(index, index + 4);
+        return;
+      }
       submit.disabled = true;
       aliasError.textContent = "";
       try {
-        await request("agent-script", {operation: "rename-window", id, alias: aliasInput.value});
-        if (panel.editing === id && element.isConnected) finishEditing();
+        const update = panel.editArguments
+          ? {operation: "save-window-arguments", id, arguments: aliasInput.value}
+          : {operation: "rename-window", id, alias: aliasInput.value};
+        await request("agent-script", update);
+        if (panel.pendingEdit === edit && panel.editing === id && element.isConnected) finishEditing();
       } catch (error) {
-        if (panel.editing === id) aliasError.textContent = errorText(error);
+        if (panel.pendingEdit === edit && panel.editing === id) aliasError.textContent = errorText(error);
       } finally { submit.disabled = false; }
     });
     list.addEventListener("pointerdown", event => {
@@ -511,14 +570,14 @@ function initScriptWindows() {
     });
     function markDrop(event) {
       if (windowDrag?.panel !== panel) return;
-      const target = event.target.closest("[data-session-id]");
+      const target = event.target.closest("[data-window-record-id]");
       $(".drop-before, .drop-after", list)?.classList.remove("drop-before", "drop-after");
-      if (!target || target.dataset.sessionId === windowDrag.id) return;
+      if (!target || target.dataset.windowRecordId === windowDrag.id) return;
       const {top, height} = target.getBoundingClientRect();
       const after = event.clientY > top + height / 2;
       event.preventDefault();
       target.classList.add(after ? "drop-after" : "drop-before");
-      return {id: target.dataset.sessionId, after};
+      return {id: target.dataset.windowRecordId, after};
     }
     list.addEventListener("dragover", markDrop);
     list.addEventListener("drop", event => {
@@ -537,25 +596,76 @@ function initScriptWindows() {
     });
     list.addEventListener("click", async event => {
       const rename = event.target.closest("[data-rename-window]");
-      if (rename) {
-        const row = sessions(file).find(item => item.id === rename.dataset.renameWindow);
+      const argumentsButton = event.target.closest("[data-edit-window-args]");
+      if (rename || argumentsButton) {
+        const row = sessions(file).find(item => item.id === (argumentsButton?.dataset.editWindowArgs || rename?.dataset.renameWindow));
         if (!row) return;
         pin(panel);
+        const edit = Symbol();
+        panel.pendingEdit = edit;
+        let value = row.alias || "";
+        if (argumentsButton) {
+          try {
+            value = (await request("agent-script", {operation: "get-window-arguments", id: row.id})).arguments;
+          } catch (error) { toast(errorText(error), true); return; }
+        }
+        if (panel.pendingEdit !== edit || !element.isConnected || !sessions(file).some(item => item.id === row.id)) return;
         panel.editing = row.id;
-        aliasInput.value = row.alias || "";
+        panel.editArguments = !!argumentsButton;
+        panel.argumentTemplate = argumentsButton && !value.trim() ? WINDOW_ARGUMENT_TEMPLATES[panel.agent] || "" : "";
+        const label = $("[data-i18n]", editor);
+        label.textContent = t(argumentsButton ? "editAgentWindowArguments" : label.dataset.i18n);
+        aliasInput.maxLength = argumentsButton ? 4096 : 80;
+        aliasInput.placeholder = t(argumentsButton ? "agentWindowArgumentsPlaceholder" : aliasInput.dataset.placeholder);
+        aliasInput.value = panel.argumentTemplate || value;
+        $(".script-window-args-hint", editor).classList.toggle("hidden", !argumentsButton);
         aliasError.textContent = "";
         editor.classList.remove("hidden");
         place(panel);
         aliasInput.focus();
-        aliasInput.select();
+        if (panel.argumentTemplate) {
+          const index = panel.argumentTemplate.indexOf("UUID");
+          aliasInput.setSelectionRange(index, index + 4);
+        } else aliasInput.select();
         return;
       }
-      const windowButton = event.target.closest("[data-window-id]");
+      const forget = event.target.closest("[data-forget-window]");
+      if (forget) {
+        const row = sessions(file).find(item => item.id === forget.dataset.forgetWindow);
+        if (!row) return;
+        pin(panel);
+        openAction(t("forgetAgentWindow"), t(row.closed ? "forgetClosedWindowConfirm" : "forgetOpenWindowConfirm", {name: row.alias || row.title}), async () => {
+          await request("agent-script", {operation: "forget-window", id: row.id});
+          windowOrder[panel.key] = (windowOrder[panel.key] || []).filter(id => id !== row.id);
+          try { localStorage.setItem(orderKey(), JSON.stringify(windowOrder)); } catch {}
+          toast(t("agentWindowForgotten"));
+        }, true, "forgetAgentWindow");
+        return;
+      }
+      const terminate = event.target.closest("[data-terminate-window]");
+      if (terminate) {
+        const row = sessions(file).find(item => item.id === terminate.dataset.terminateWindow);
+        if (!row || row.closed) return;
+        pin(panel);
+        openAction(t("closeAgentWindow"), t("closeAgentWindowConfirm", {name: row.alias || row.title}), async () => {
+          await request("agent-script", {operation: "close-window", id: row.id});
+          toast(t("agentWindowCloseRequested"));
+        }, true, "closeAgentWindow");
+        return;
+      }
+      const windowButton = event.target.closest("[data-window-id], [data-open-window]");
       if (!windowButton) return;
+      const opening = !!windowButton.dataset.openWindow;
+      const id = windowButton.dataset.openWindow || windowButton.dataset.windowId;
+      const row = sessions(file).find(item => item.id === id);
+      if (!row || !!row.closed !== opening) return;
+      if (opening) windowButton.disabled = true;
       try {
-        const result = await request("agent-script", {operation: "focus-window", id: windowButton.dataset.windowId});
-        if (!result.focused) toast(t("agentWindowFlashing"));
+        const result = await request("agent-script", {operation: opening ? "restore-window" : "focus-window", id});
+        if (opening) toast(t("agentWindowRestoring"));
+        else if (!result.focused) toast(t("agentWindowFlashing"));
       } catch (error) { toast(errorText(error), true); }
+      finally { if (opening) windowButton.disabled = false; }
     });
     return panel;
   }
@@ -639,7 +749,7 @@ function initScriptWindows() {
     const badge = event.target.closest("button.script-window-count");
     if (!badge) return closeOutside(event);
     const panel = show(controlFor(badge), true);
-    if (event.detail === 0 && panel) ($("[data-window-id]", panel.list) || panel.closeButton).focus();
+    if (event.detail === 0 && panel) ($("[data-window-id], [data-open-window]", panel.list) || panel.closeButton).focus();
   });
   document.addEventListener("close", event => {
     for (const panel of panels.values()) {
@@ -657,10 +767,10 @@ function initScriptWindows() {
       hide();
     } else if (event.key === "ArrowDown") {
       const control = controlFor(event.target);
-      if (!control || !count(control.dataset.id)) return;
+      if (!control || !sessions(control.dataset.id).length) return;
       event.preventDefault();
       const panel = show(control, true);
-      if (panel) $("[data-window-id]", panel.list)?.focus();
+      if (panel) $("[data-window-id], [data-open-window]", panel.list)?.focus();
     }
   });
   document.addEventListener("scroll", event => {

@@ -88,6 +88,12 @@ function Initialize-AgentLoginIsolation {
             & $guardGeminiProject
             $command = Get-Command -Name $Name -CommandType Application, ExternalScript -ErrorAction SilentlyContinue | Select-Object -First 1
             if (-not $command) { throw "$Name is not installed or is not on PATH. Install it, then run this BAT again." }
+            if ($global:ProxyDeskRunningSavedArguments -and
+                [IO.Path]::GetExtension($command.Source) -in @('.cmd', '.bat') -and
+                ($args -match '[&|<>^()%!"\r\n]')) {
+                throw 'These saved arguments need a native executable or PowerShell launcher instead of a CMD shim.'
+            }
+            if ($global:ProxyDeskWindowCheckpoint) { Write-ProxyDeskWindowCheckpoint }
             & $command.Source @prefixArguments @args
         } catch {
             $global:LASTEXITCODE = 1

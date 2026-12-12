@@ -1159,6 +1159,36 @@ def main():
                 window.qaWindowFocus = payload.id;
                 return Promise.resolve(new Response(JSON.stringify({{focused: true}})));
               }}
+              if (payload.operation === 'run') {{
+                window.qaNewWindow = payload.file;
+                return Promise.resolve(new Response(JSON.stringify({{managed: true}})));
+              }}
+              if (payload.operation === 'close-window' || payload.operation === 'restore-window') {{
+                window.qaWindowOperation = payload.operation;
+                const row = qaScriptWindows.find(item => item.id === payload.id);
+                row.closed = payload.operation === 'close-window';
+                row.lastActive = !row.closed;
+                row.foreground = false;
+                row.cwd = 'C:/Demo';
+                row.canEditArguments = true;
+                qaPushScriptWindows();
+                return Promise.resolve(new Response(JSON.stringify({{requested: true}})));
+              }}
+              if (payload.operation === 'get-window-arguments') {{
+                return Promise.resolve(new Response(JSON.stringify({{arguments: window.qaSavedArguments || ''}})));
+              }}
+              if (payload.operation === 'save-window-arguments') {{
+                window.qaSavedArguments = payload.arguments;
+                qaScriptWindows.find(item => item.id === payload.id).arguments = payload.arguments;
+                qaPushScriptWindows();
+                return Promise.resolve(new Response(JSON.stringify({{saved: true}})));
+              }}
+              if (payload.operation === 'forget-window') {{
+                window.qaForgotten = payload.id;
+                window.qaScriptWindows = qaScriptWindows.filter(item => item.id !== payload.id);
+                qaPushScriptWindows();
+                return Promise.resolve(new Response(JSON.stringify({{removed: true}})));
+              }}
               if (payload.operation === 'rename-window') {{
                 qaScriptWindows.find(item => item.id === payload.id).alias = payload.alias;
                 qaPushScriptWindows();
@@ -1173,11 +1203,11 @@ def main():
         assert page.evaluate("[...document.querySelectorAll('.script-window-label')].map(title => title.textContent).join(',') === 'Second terminal,First terminal'")
         page.evaluate("Object.assign(qaScriptWindows[1], {lastActive:true, foreground:true}); qaPushScriptWindows()")
         assert page.evaluate("document.querySelector('.script-window-row.is-active [aria-current=true]').dataset.windowId === 'earliest'")
-        foreground_color = page.evaluate("getComputedStyle(document.querySelector('.is-foreground .script-window-meta b')).backgroundColor")
+        foreground_color = page.evaluate("getComputedStyle(document.querySelector('.is-foreground .script-window-status')).backgroundColor")
         page.evaluate("qaScriptWindows[1].foreground = false; qaPushScriptWindows()")
-        assert page.evaluate("getComputedStyle(document.querySelector('.is-recent .script-window-meta b')).backgroundColor") != foreground_color
+        assert page.evaluate("getComputedStyle(document.querySelector('.is-recent .script-window-status')).backgroundColor") != foreground_color
         page.evaluate("qaScriptWindows[1].lastActive = false; qaScriptWindows[0].lastActive = true; qaPushScriptWindows()")
-        assert page.evaluate("document.querySelectorAll('.script-window-row.is-active').length === 1 && !!document.querySelector('[data-window-id=recent] .script-window-meta b')")
+        assert page.evaluate("document.querySelectorAll('.script-window-row.is-active').length === 1 && document.querySelector('.is-recent .script-window-status').textContent === t('windowBackground')")
         assert page.evaluate(f"document.querySelector('.script-windows-heading').textContent === {json.dumps(Path(path).name)}")
         page.evaluate("document.activeElement.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape', bubbles: true}))")
         assert page.evaluate("""(() => {
@@ -1235,7 +1265,7 @@ def main():
         page.wait("!!document.querySelector('.is-recent [data-window-id=recent]')")
         points = page.evaluate("""(() => {
           const grip = document.querySelector('[data-order-window=earliest]').getBoundingClientRect();
-          const above = document.querySelector('[data-session-id=recent]').getBoundingClientRect();
+          const above = document.querySelector('[data-window-record-id=recent]').getBoundingClientRect();
           return [{x: grip.left + grip.width / 2, y: grip.top + grip.height / 2},
                   {x: grip.left + grip.width / 2, y: above.top + 5}];
         })()""")
@@ -1250,9 +1280,9 @@ def main():
             page.call("Input.dispatchDragEvent", {"type": phase, "data": page.drag_data, **end})
         page.call("Input.dispatchMouseEvent", {"type": "mouseReleased", "button": "left", "clickCount": 1, **end})
         page.call("Input.setInterceptDrags", {"enabled": False})
-        page.wait("document.querySelector('.script-window-row').dataset.sessionId === 'earliest'")
+        page.wait("document.querySelector('.script-window-row').dataset.windowRecordId === 'earliest'")
         page.evaluate("qaScriptWindows[0].foreground = false; qaPushScriptWindows()")
-        assert page.evaluate("document.querySelector('.script-window-row').dataset.sessionId === 'earliest'")
+        assert page.evaluate("document.querySelector('.script-window-row').dataset.windowRecordId === 'earliest'")
         page.click('[data-rename-window=recent]')
         assert page.evaluate("document.activeElement.name === 'alias'")
         page.evaluate("document.activeElement.value='Discarded alias'")
@@ -1271,6 +1301,87 @@ def main():
         page.evaluate("qaScriptWindows[0].title = 'Title changed'; qaScriptWindows.splice(1, 1); qaPushScriptWindows()")
         assert page.evaluate("document.querySelector('[data-window-id=recent] strong').textContent === 'Title changed' && document.querySelector('[data-window-id=recent] .script-window-alias').textContent === 'Work session' && !document.querySelector('[data-window-id=earliest]')")
         assert page.evaluate("[...document.querySelectorAll('.script-window-count:not([hidden])')].every(badge => badge.textContent === '1') && !!document.querySelector('.script-window-count:not([hidden])')")
+        assert page.evaluate("document.querySelector('[data-new-window]').nextElementSibling.matches('[data-pin-window-panel]')")
+        page.click("[data-new-window]")
+        page.wait(f"window.qaNewWindow === {json.dumps(path)}")
+        page.click("[data-terminate-window=recent]")
+        assert page.evaluate("document.querySelector('#action-dialog').open && document.querySelector('#action-description').textContent.includes('Work session')")
+        page.click("#action-cancel")
+        assert page.evaluate("!window.qaWindowOperation && !document.querySelector('[data-window-record-id=recent]').classList.contains('is-closed')")
+        assert page.evaluate("""(() => {
+          const button = document.querySelector('[data-terminate-window=recent]');
+          const panel = button.closest('.script-windows-popup');
+          panel.style.zIndex = '900';
+          button.dispatchEvent(new PointerEvent('pointerover', {bubbles: true, pointerType: 'mouse'}));
+          const tooltip = document.querySelector('#tooltip:not([hidden])');
+          const above = tooltip && Number(getComputedStyle(tooltip).zIndex) > Number(getComputedStyle(panel).zIndex);
+          panel.style.removeProperty('z-index');
+          return above && !button.textContent.trim() && !!button.querySelector('svg') && tooltip?.textContent === t('closeAgentWindow');
+        })()""")
+        page.click("[data-terminate-window=recent]")
+        page.click("#action-confirm")
+        page.wait("window.qaWindowOperation === 'close-window' && !!document.querySelector('.is-closed [data-open-window=recent]')")
+        assert page.evaluate("""(() => {
+          const button = document.querySelector('[data-open-window=recent]');
+          button.dispatchEvent(new PointerEvent('pointerover', {bubbles: true, pointerType: 'mouse'}));
+          const tooltip = document.querySelector('#tooltip:not([hidden])');
+          return !button.textContent.trim() && !!button.querySelector('svg') && tooltip?.textContent === t('openAgentWindow');
+        })()""")
+        assert page.evaluate("document.querySelector('.script-window-count.has-history:not([hidden])').textContent === '0'")
+        assert page.evaluate("document.querySelector('.is-closed .script-window-directory').textContent === 'C:/Demo'")
+        page.evaluate("qaScriptWindows[0].agentCwd = 'C:/Demo/Project'; qaPushScriptWindows()")
+        assert page.evaluate("""(() => {
+          const row = document.querySelector('.is-closed');
+          const directory = row.querySelector('.script-window-directory');
+          const style = getComputedStyle(row);
+          return directory.textContent === 'C:/Demo/Project' && directory.dataset.tooltip.includes('C:/Demo') &&
+            style.borderTopColor !== style.borderBottomColor && style.boxShadow.includes('inset');
+        })()""")
+        page.click(".is-closed .script-window-info")
+        assert page.evaluate("window.qaWindowOperation === 'close-window' && !document.querySelector('.is-closed [data-window-id]')")
+        page.click("[data-edit-window-args=recent]")
+        page.wait("document.activeElement.name === 'alias' && document.activeElement.maxLength === 4096")
+        templates = {
+            "codex": "resume UUID --dangerously-bypass-approvals-and-sandbox --dangerously-bypass-hook-trust",
+            "claude": "--resume UUID --dangerously-skip-permissions",
+            "antigravity": "--resume UUID --dangerously-skip-permissions",
+        }
+        assert page.evaluate("WINDOW_ARGUMENT_TEMPLATES") == templates
+        agent = page.evaluate(f"""[...document.querySelectorAll('[data-terminal-script]')]
+          .find(button => scriptWindowKey(button.dataset.id) === scriptWindowKey({json.dumps(path)})).dataset.agent""")
+        template = templates.get(agent, "")
+        assert page.evaluate("document.activeElement.value") == template
+        if template:
+            assert page.evaluate("document.activeElement.value.slice(document.activeElement.selectionStart, document.activeElement.selectionEnd)") == "UUID"
+            page.evaluate("document.activeElement.form.requestSubmit()")
+            assert page.evaluate("document.querySelector('.script-window-editor .form-error').textContent === t('agentWindowReplaceUUID') && !window.qaSavedArguments")
+        saved_args = (template or "resume UUID").replace("UUID", "b813b287-d907-4223-a8e0-5976d9158363")
+        page.evaluate(f"document.activeElement.value={json.dumps(saved_args)}; document.activeElement.form.requestSubmit()")
+        page.wait("document.querySelector('.script-window-editor').classList.contains('hidden') && qaScriptWindows[0].arguments")
+        page.click("[data-edit-window-args=recent]")
+        page.wait(f"document.activeElement.value === {json.dumps(saved_args)}")
+        page.click("[data-cancel-window-alias]")
+        assert page.evaluate("""(() => {
+          const row = document.querySelector('[data-window-record-id=recent]');
+          const title = row.querySelector('strong');
+          const dir = row.querySelector('.script-window-directory');
+          const args = row.querySelector('.script-window-arguments');
+          const status = row.querySelector('.script-window-status');
+          const open = row.querySelector('[data-open-window]');
+          return !row.querySelector('time') && title.getBoundingClientRect().top < dir.getBoundingClientRect().top &&
+            dir.getBoundingClientRect().top < args.getBoundingClientRect().top &&
+            args.textContent === qaSavedArguments && status.textContent === t('windowClosed') &&
+            status.getBoundingClientRect().bottom <= open.getBoundingClientRect().top;
+        })()""")
+        page.click("[data-open-window=recent]")
+        page.wait("window.qaWindowOperation === 'restore-window' && !!document.querySelector('[data-window-id=recent]')")
+        page.evaluate("qaScriptWindows.push({...qaScriptWindows[0], id:'disposable', closed:true}); qaPushScriptWindows()")
+        page.click('[data-forget-window=disposable]')
+        page.click("#action-cancel")
+        assert page.evaluate("!window.qaForgotten && !!document.querySelector('[data-window-record-id=disposable]')")
+        page.click('[data-forget-window=disposable]')
+        page.click("#action-confirm")
+        page.wait("window.qaForgotten === 'disposable' && !document.querySelector('[data-window-record-id=disposable]')")
         point = page.evaluate(f"""(() => {{
           const next = [...document.querySelectorAll('.entry-files [data-terminal-script]')].find(item =>
             item.dataset.id !== {json.dumps(path)} && item.getBoundingClientRect().bottom < innerHeight);

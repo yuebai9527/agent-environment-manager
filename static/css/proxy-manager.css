@@ -401,12 +401,38 @@ button.node-number:active { cursor: grabbing; }
 .script-window-row.is-foreground { background: #dbeafe; border-color: #6899e5; border-inline-start-color: var(--blue); }
 .script-window-row.is-foreground strong { color: #123f92; }
 .script-window-row.is-recent { background: #f3f7fd; border-color: #b4c8e4; border-inline-start-color: #7292be; }
-.script-window-meta { display: grid; flex: none; justify-items: end; gap: 2px; line-height: 1.25; }
-.script-window-meta b { font-size: .75rem; padding: 1px 6px; border: 1px solid; border-radius: 5px; white-space: nowrap; }
-.is-foreground .script-window-meta b { color: white; background: #1d53bc; border-color: #1d53bc; }
-.is-recent .script-window-meta b { color: #395a86; background: white; border-color: #9eb6d7; }
+.script-window-row.is-closed {
+  background: linear-gradient(#e2e8f0, #edf1f6);
+  border-color: #a3b0c2 #bac5d3 #f9fbfe;
+  border-inline-start-color: #8b9cb2;
+  box-shadow: inset 0 2px 4px #2b405538, inset 1px 0 3px #384f6926, inset 0 -1px 0 #ffffffa8;
+}
+.script-window-row.is-closed:is(:hover, :focus-within) { background: linear-gradient(#dbe4ef, #e7eef7); }
+.script-window-actions { flex: none; align-self: flex-start; display: grid; justify-items: end; gap: 3px; padding: 5px 0; }
+.script-window-buttons { display: flex; align-items: center; gap: 2px; }
+.script-window-status {
+  margin-inline-end: 2px;
+  padding: 1px 6px;
+  border: 1px solid #b1bfd0;
+  border-radius: 5px;
+  background: #fff;
+  color: #40536e;
+  font-size: .75rem;
+  font-weight: 700;
+  line-height: 1.25;
+  white-space: nowrap;
+}
+.is-foreground .script-window-status { color: white; background: #1d53bc; border-color: #1d53bc; }
+.is-recent .script-window-status { color: #395a86; border-color: #9eb6d7; }
 .script-window-focus { flex: 1; min-width: 0; justify-content: space-between; gap: 9px; padding: 8px 10px; background: transparent; color: #102d52; text-align: start; font-size: .95rem; }
 .script-window-focus:hover { filter: none; }
+.script-window-info { display: flex; flex: 1; align-items: center; min-width: 0; gap: 6px; padding: 8px 4px; }
+.script-window-info .script-window-label strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.script-window-open { flex: none; width: 26px; height: 26px; padding: 0; }
+.script-window-description { display: grid; flex: 1; gap: 3px; min-width: 0; }
+.script-window-directory, .script-window-arguments { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: .75rem; }
+.script-window-directory { color: var(--muted); }
+.script-window-arguments { color: #244f82; }
 .script-window-rename:hover { background: #fff; filter: none; }
 .script-window-label { display: flex; flex: 1; align-items: baseline; gap: 7px; min-width: 0; overflow-wrap: anywhere; }
 .script-window-label strong { min-width: 0; font-weight: 750; }
@@ -422,9 +448,10 @@ button.node-number:active { cursor: grabbing; }
   font-weight: 700;
   line-height: 1.45;
 }
-.script-windows-popup time { color: var(--muted); font-size: .75rem; font-weight: 400; }
-.script-windows-popup time { flex: none; white-space: nowrap; }
 .script-window-rename { flex: none; width: 26px; height: 26px; background: transparent; }
+.script-window-rename.has-arguments { color: #174cb0; background: #e1edff; }
+.script-window-terminate { flex: none; width: 26px; height: 26px; color: #8d2641; background: transparent; }
+.script-window-terminate:hover { background: #fae3e8; }
 .script-window-grip { flex: none; width: 24px; height: 28px; margin-inline-start: 2px; background: transparent; cursor: grab; }
 .script-window-grip:active { cursor: grabbing; }
 .script-window-row.is-dragging { opacity: .55; }
@@ -479,6 +506,7 @@ button.node-number:active { cursor: grabbing; }
   text-decoration: none;
 }
 .script-window-count[hidden] { display: none; }
+.script-window-count.has-history { background: #edf1f7; color: #40536e; }
 .script-window-count[aria-pressed="true"] { background: var(--blue); color: white; }
 .script-icon { position: relative; display: inline-flex; justify-content: center; align-items: center; flex: 0 0 17px; height: 18px; }
 .script-icon .environment-logo {

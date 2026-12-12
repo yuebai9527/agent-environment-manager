@@ -29,7 +29,7 @@ from functools import lru_cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
-from agent_windows import AgentWindows, managed_launcher, window_marker
+from agent_windows import AgentWindows, WINDOW_ARGUMENT_AGENTS, managed_launcher, parse_launch_arguments, window_marker
 from antigravity_acp import APP_DATA_DIR as ACP_DATA_DIR
 from null_browser import (
     ASSOCSTR_EXECUTABLE, ASSOCSTR_PROGID, NullBrowser, NullBrowserError, is_null_browser, query_association,
@@ -68,7 +68,7 @@ UPSTREAM_CLIENTS = {
 UPSTREAM_GUI_APPS = {"v2rayn.exe", "clash verge.exe", "clash-verge.exe"}
 SCRIPT_PREFIX = "startWtByProxy-"
 JOURNAL = ".proxy-manager-transaction.json"
-TERMINAL_POLICY_SCRIPTS = ("use-proxy-new.ps1", "agent-login-isolation.ps1")
+TERMINAL_POLICY_SCRIPTS = ("use-proxy-new.ps1", "agent-login-isolation.ps1", "agent-window-session.ps1")
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 MAX_BODY = 1024 * 1024
 LOCK = threading.RLock()
@@ -656,6 +656,51 @@ class Manager:
             if focused is None:
                 raise ManagerError("agent_window_closed", status=404)
             return {"focused": focused}
+        if operation in ("close-window", "restore-window", "get-window-arguments",
+                         "save-window-arguments", "forget-window"):
+            identifier = payload.get("id")
+            if not isinstance(identifier, str) or not re.fullmatch(r"[0-9a-f]{32}", identifier):
+                raise ManagerError("invalid_request")
+            try:
+                if operation == "close-window":
+                    sent = self.agent_windows.close_window(identifier)
+                    if sent is None:
+                        raise ManagerError("agent_window_closed", status=404)
+                    if not sent:
+                        raise ManagerError("agent_window_close_failed")
+                    return {"requested": True}
+                if operation == "forget-window":
+                    if not self.agent_windows.forget(identifier):
+                        raise ManagerError("agent_window_record_unavailable", status=409)
+                    return {"removed": True}
+                if operation in ("get-window-arguments", "save-window-arguments"):
+                    record = self.agent_windows.record(identifier)
+                    if not record:
+                        raise ManagerError("agent_window_record_unavailable", status=404)
+                    if operation == "get-window-arguments":
+                        return {"arguments": record.get("arguments", "")}
+                    value = payload.get("arguments")
+                    try:
+                        words = parse_launch_arguments(value)
+                    except ValueError as exc:
+                        raise ManagerError("invalid_agent_window_arguments") from exc
+                    value = value.strip() if words else ""
+                    profile = record.get("profile")
+                    if value:
+                        path = self.agent_script_path(agent_script_reference(record["file"]))
+                        launcher = self.read_agent_launcher(path)
+                        if not launcher or launcher[0] not in WINDOW_ARGUMENT_AGENTS:
+                            raise ManagerError("agent_window_arguments_unsupported")
+                        profile = list(launcher[:2])
+                    if not self.agent_windows.save_arguments(identifier, value, profile):
+                        raise ManagerError("agent_window_record_unavailable", status=409)
+                    return {"saved": True}
+                saved = self.agent_windows.archived(identifier)
+                if not saved:
+                    raise ManagerError("agent_window_not_archived", status=409)
+                return self.open_agent_script({"operation": "run", "file": saved["file"]}, restore=saved)
+            except OSError as exc:
+                raise ManagerError("agent_window_operation_failed", str(exc)) from exc
         if operation not in ("apps", "pick-app", "save-apps"):
             return self.open_agent_script(payload)
         defaults = self.agent_script_defaults()
@@ -773,7 +818,7 @@ class Manager:
                 raise ManagerError("script_delete_failed", str(exc)) from exc
             return {"backup": backup, "revision": self.revision()}
 
-    def open_agent_script(self, payload):
+    def open_agent_script(self, payload, restore=None):
         operation = payload.get("operation")
         if operation not in ("run", "edit", "folder"):
             raise ManagerError("invalid_request")
@@ -796,36 +841,67 @@ class Manager:
                 editor = self.validate_script_app("editor", self.agent_script_apps()["editor"])
                 subprocess.Popen([editor or self.agent_script_editor(), str(path)], cwd=directory)
             else:
-                return {"opened": str(path), "managed": self.run_agent_launcher(path, launcher)}
+                managed = self.run_agent_launcher(path, launcher, restore) if restore else self.run_agent_launcher(path, launcher)
+                return {"opened": str(path), "managed": managed}
         except OSError as exc:
             raise ManagerError("script_open_failed", str(exc)) from exc
         return {"opened": str(directory if operation == "folder" else path)}
 
-    def run_agent_launcher(self, path, launcher):
+    def run_agent_launcher(self, path, launcher, restore=None):
         terminal = self.validate_script_app("terminal", self.agent_script_apps()["terminal"])
         environment = os.environ.copy()
         if terminal:
             environment["PATH"] = str(Path(terminal).parent) + os.pathsep + environment.get("PATH", "")
             environment["NoDefaultCurrentDirectoryInExePath"] = "1"
-        identifier = uuid.uuid4().hex
+        state_token = uuid.uuid4().hex
+        identifier = restore["id"] if restore else state_token
         content = managed_launcher(launcher[2], identifier) if launcher and self.agent_windows.desktop else None
+        profile = list(launcher[:2]) if launcher else None
+        launch_settings = {}
+        if restore:
+            if not content:
+                raise ManagerError("agent_window_restore_unsupported")
+            try:
+                arguments = parse_launch_arguments(restore.get("arguments", ""))
+            except ValueError as exc:
+                raise ManagerError("invalid_agent_window_arguments") from exc
+            if arguments:
+                if not profile or profile[0] not in WINDOW_ARGUMENT_AGENTS:
+                    raise ManagerError("agent_window_arguments_unsupported")
+                if restore.get("profile") != profile:
+                    raise ManagerError("agent_window_profile_changed")
+                launch_settings.update(launchArgs=arguments, argumentCwd=restore.get("argumentCwd", ""))
+            launch_settings["cwd"] = restore.get("cwd", "")
         wrapper = None
+        checkpoint = None
+        registered = False
         try:
             if content:
                 # A sibling BAT keeps existing %~dp0 references and user shell setup intact.
-                wrapper = path.with_name(f".proxy-manager-launch-{identifier}.bat")
+                wrapper = path.with_name(f".proxy-manager-launch-{state_token}.bat")
                 wrapper.write_bytes(content.replace("\n", "\r\n").encode("utf-8"))
-                self.agent_windows.launch(path.relative_to(self.root).as_posix(), identifier)
+                registered = self.agent_windows.launch(path.relative_to(self.root).as_posix(), identifier, profile,
+                                                       restoring=bool(restore), state_token=state_token)
+                if not registered:
+                    wrapper.unlink(missing_ok=True)
+                    raise ManagerError("agent_window_not_archived", status=409)
+                checkpoint = self.agent_windows.state_path(state_token)
+                checkpoint.write_bytes(b"{}")
                 environment["PROXY_DESK_AGENT_WINDOW"] = identifier
                 environment["PROXY_DESK_AGENT_WINDOW_LABEL"] = path.stem
+                environment["PROXY_DESK_AGENT_WINDOW_STATE"] = str(checkpoint)
+                environment["PROXY_DESK_AGENT_WINDOW_RESTORE"] = json.dumps(launch_settings, ensure_ascii=False)
             environment["PROXY_DESK_AGENT_SCRIPT"] = str(wrapper or path)
             # Expand the path in a quoted CMD argument with delayed expansion disabled.
             command = 'cmd.exe /d /v:off /s /c ""%PROXY_DESK_AGENT_SCRIPT%""'
             process = subprocess.Popen(command, cwd=path.parent, env=environment, creationflags=NO_WINDOW)
         except OSError:
             if wrapper:
-                self.agent_windows.cancel(identifier)
+                if registered:
+                    self.agent_windows.cancel(identifier)
                 wrapper.unlink(missing_ok=True)
+            if checkpoint:
+                checkpoint.unlink(missing_ok=True)
             raise
         if wrapper:
             def clean_up():
@@ -2192,7 +2268,7 @@ print(json.dumps(selected))
                           agentTypes=list(AGENTS), agentEnvironments=self.agent_environments_view(result), agentEnvironmentNotes=True,
                           suggestedAgentHomes=suggested, agentDirectoryPicker=True, agentLaunchersOnly=True,
                           agentScriptActions=True, agentScriptDelete=True, agentWindows=bool(self.agent_windows.desktop),
-                          agentWindowAliases=True,
+                          agentWindowAliases=True, agentWindowRecovery=True, agentWindowArguments=True,
                           nodeWorkspace=True, nodeDetails=True,
                           configRevision=fingerprint.hexdigest())
         try:

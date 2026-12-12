@@ -117,12 +117,14 @@
   <template id="script-windows-template"><section class="script-windows-popup" role="group">
     <header class="script-windows-header">
       <div class="script-windows-logo" aria-hidden="true"></div><strong class="script-windows-heading"></strong>
+      <button type="button" class="icon-button" data-new-window></button>
       <button type="button" class="icon-button" data-pin-window-panel aria-pressed="false"></button>
       <button type="button" class="icon-button" data-close-window-panel></button>
     </header>
     <div class="script-windows-list"></div>
     <form class="script-window-editor hidden">
       <label><span data-i18n="agentWindowAlias"></span><input name="alias" maxlength="80" autocomplete="off" data-placeholder="agentWindowAliasPlaceholder"></label>
+      <p class="form-note script-window-args-hint hidden" data-i18n="agentWindowArgumentsHint"></p>
       <p class="form-error" role="alert"></p>
       <div class="script-window-editor-actions">
         <button type="button" class="secondary" data-cancel-window-alias data-i18n="cancel"></button>

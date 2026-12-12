@@ -7,6 +7,7 @@ import base64
 import ctypes
 import importlib.util
 import json
+import sqlite3
 import re
 from pathlib import Path
 import shutil
@@ -1197,7 +1198,8 @@ class ManagerTests(unittest.TestCase):
 
     def test_script_actions_use_selected_apps_and_only_open_managed_bats(self):
         entry = self.manager.choose(self.manager.model()["entries"], "in-term-2-socks")
-        script = Path(self.generate(entry)["path"])
+        generated = self.generate(entry)
+        script = Path(generated["path"])
         reference = script.relative_to(self.root).as_posix()
         initial = script.read_bytes()
         default = self.manager.manage_agent_script({"operation": "apps"})["defaults"]["editor"]
@@ -1226,7 +1228,8 @@ class ManagerTests(unittest.TestCase):
             identifier = environment["PROXY_DESK_AGENT_WINDOW"]
             self.assertEqual(Path(environment["PROXY_DESK_AGENT_SCRIPT"]),
                              script.with_name(f".proxy-manager-launch-{identifier}.bat"))
-            register.assert_called_once_with(reference, identifier)
+            register.assert_called_once_with(reference, identifier, ["codex", generated["home"]],
+                                             restoring=False, state_token=identifier)
             self.assertEqual(command.kwargs["env"]["PATH"].split(os.pathsep)[0], str(tools))
             self.manager.manage_agent_script({"operation": "edit", "file": str(script.relative_to(self.root))})
             launch.assert_called_with([str(editor), str(script)], cwd=script.parent)
@@ -1337,6 +1340,94 @@ class ManagerTests(unittest.TestCase):
             with self.assertRaisesRegex(pm.ManagerError, "agent_window_closed"):
                 self.manager.manage_agent_script({"operation": "focus-window", "id": identifier})
             launch.assert_called_once()
+
+    def test_closing_preserves_the_checkpoint_and_restore_uses_same_profile(self):
+        entry = self.manager.choose(self.manager.model()["entries"], "in-term-2-socks")
+        script = self.generate(entry)
+        reference = Path(script["path"]).relative_to(self.root).as_posix()
+        identifier = uuid.uuid4().hex
+        tracker = self.manager.agent_windows
+        tracker.managed[identifier] = {"id": identifier, "file": reference, "started": 1, "hwnd": 123,
+                                       "alias": "Work", "profile": ["codex", script["home"]]}
+        tracker.state_path(identifier).write_bytes(pm.encode_json({"cwd": str(self.root)}))
+        with (patch.object(tracker, "desktop") as desktop, patch.object(tracker, "start"),
+              patch.object(pm.subprocess, "Popen") as launch):
+            desktop.owns.return_value = True
+            desktop.title.return_value = "Working terminal"
+            tracker.scan()
+            self.assertEqual(self.manager.manage_agent_script({"operation": "close-window", "id": identifier}),
+                             {"requested": True})
+            desktop.request_close.assert_called_once_with(123)
+            self.assertFalse(tracker.snapshot[0]["closed"])
+            desktop.owns.return_value = False
+            tracker.scan()
+            self.assertTrue(tracker.snapshot[0]["closed"])
+            self.assertEqual(tracker.snapshot[0]["alias"], "Work")
+            restored_tracker = pm.AgentWindows(tracker.registry, tracker.write, tracker.tab_titles, desktop=desktop)
+            self.assertEqual(restored_tracker.archived(identifier)["cwd"], str(self.root))
+            arguments = f'--dangerously-bypass-approvals-and-sandbox --dangerously-bypass-hook-trust resume {uuid.uuid4()}'
+            self.manager.manage_agent_script({"operation": "save-window-arguments", "id": identifier, "arguments": arguments})
+            self.assertEqual(tracker.snapshot[0]["arguments"], arguments)
+            self.assertEqual(self.manager.manage_agent_script({"operation": "get-window-arguments", "id": identifier}),
+                             {"arguments": arguments})
+            self.manager.manage_agent_script({"operation": "restore-window", "id": identifier})
+            env = launch.call_args.kwargs["env"]
+            self.assertEqual(env["PROXY_DESK_AGENT_WINDOW"], identifier)
+            self.assertEqual(json.loads(env["PROXY_DESK_AGENT_WINDOW_RESTORE"])["launchArgs"], arguments.split())
+            self.assertNotEqual(env["PROXY_DESK_AGENT_WINDOW_STATE"], str(tracker.state_path(identifier)))
+            with self.assertRaisesRegex(pm.ManagerError, "agent_window_not_archived"):
+                self.manager.manage_agent_script({"operation": "restore-window", "id": identifier})
+            tracker.cancel(identifier)
+            self.manager.manage_agent_script({"operation": "save-window-arguments", "id": identifier, "arguments": "  "})
+            self.manager.manage_agent_script({"operation": "restore-window", "id": identifier})
+            env = launch.call_args.kwargs["env"]
+            self.assertEqual(json.loads(env["PROXY_DESK_AGENT_WINDOW_RESTORE"]), {"cwd": str(self.root)})
+            tracker.cancel(identifier)
+
+    def test_window_argument_parsing_migration_and_forgetting_live_record(self):
+        self.assertEqual(pm.parse_launch_arguments(r'--cd "D:\Project with spaces" ""'), ["--cd", r"D:\Project with spaces", ""])
+        with self.assertRaises(ValueError):
+            pm.parse_launch_arguments('--cd "unterminated directory')
+        tracker = self.manager.agent_windows
+        identifier, previous_session = uuid.uuid4().hex, str(uuid.uuid4())
+        row = {"id": identifier, "hwnd": 123, "started": 1, "file": "fixture.bat", "profile": ["codex", str(self.root)],
+               "sessionId": previous_session, "sessionCwd": str(self.root)}
+        tracker.write(tracker.registry, [row])
+        with patch.object(tracker, "desktop") as desktop:
+            migrated = pm.AgentWindows(tracker.registry, tracker.write, tracker.tab_titles, desktop=desktop)
+            desktop.owns.return_value = True
+            desktop.title.return_value = "Live"
+            migrated.scan()
+            self.assertEqual(migrated.record(identifier)["arguments"], f"resume {previous_session}")
+            self.assertTrue(migrated.forget(identifier))
+            self.assertFalse(migrated.snapshot)
+            self.assertFalse(migrated.forget(identifier))
+            desktop.request_close.assert_not_called()
+            self.assertEqual(json.loads(tracker.registry.read_bytes()), [])
+
+    def test_codex_window_directory_uses_the_exact_saved_session(self):
+        identifier = str(uuid.uuid4())
+        session_directory = r"D:\Example\AgentProject"
+        shell_directory = r"D:\gitworkspace"
+        database = self.root / "state_5.sqlite"
+        connection = sqlite3.connect(database)
+        try:
+            connection.execute("CREATE TABLE threads (id TEXT PRIMARY KEY, cwd TEXT)")
+            connection.execute("INSERT INTO threads VALUES (?, ?)", (identifier, "\\\\?\\" + session_directory))
+            connection.commit()
+        finally:
+            connection.close()
+        tracker = self.manager.agent_windows
+        row = {"profile": ["codex", str(self.root)], "cwd": shell_directory,
+               "arguments": f"--dangerously-bypass-hook-trust resume {identifier}"}
+        self.assertEqual(tracker.agent_directory("window", row, 1), session_directory)
+        self.assertEqual(row["cwd"], shell_directory)
+        row["arguments"] = f'resume {identifier} --cd "D:\My Project"'
+        self.assertEqual(tracker.agent_directory("window", row, 2), r"D:\My Project")
+        row["arguments"] = f"-c tui.resume_cwd='current' resume {identifier}"
+        self.assertEqual(tracker.agent_directory("window", row, 3), shell_directory)
+        row["arguments"] = f"resume {uuid.uuid4()}"
+        self.assertEqual(tracker.agent_directory("window", row, 4), "")
 
     def test_launcher_delete_rolls_back_on_catalog_failure_and_accepts_legacy_location(self):
         entry = self.manager.choose(self.manager.model()["entries"], "in-term-2-socks")

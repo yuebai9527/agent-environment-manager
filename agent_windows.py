@@ -1,11 +1,15 @@
 """Track Windows Terminal windows created by Agent launchers."""
 from __future__ import annotations
 
+from contextlib import closing
 import ctypes
 from ctypes import wintypes
 import json
+import ntpath
 import os
+from pathlib import Path, PureWindowsPath
 import re
+import sqlite3
 import threading
 import time
 import uuid
@@ -13,6 +17,101 @@ import uuid
 
 def window_marker(identifier):
     return f"ProxyDesk-Agent-{identifier}"
+
+
+WINDOW_ARGUMENT_AGENTS = {"codex", "claude", "gemini", "antigravity"}
+SESSION_UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.I)
+CODEX_RESUME_CWD = re.compile(r"""(?:(?:--config=)|-c)?tui\.resume_cwd\s*=\s*["']?(current|session)["']?""")
+
+
+def parse_launch_arguments(value):
+    if (not isinstance(value, str) or len(value) > 4096
+            or any(ord(char) < 32 and char != "\t" or ord(char) == 127 for char in value)):
+        raise ValueError("Invalid argument text.")
+    if not value.strip():
+        return []
+    if sum(len(match[1]) % 2 == 0 for match in re.finditer(r'(\\*)"', value)) % 2:
+        raise ValueError("Unterminated double quote.")
+    split = ctypes.WinDLL("shell32", use_last_error=True).CommandLineToArgvW
+    split.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(ctypes.c_int)]
+    split.restype = ctypes.POINTER(wintypes.LPWSTR)
+    free = ctypes.WinDLL("kernel32", use_last_error=True).LocalFree
+    free.argtypes = [wintypes.HLOCAL]
+    free.restype = wintypes.HLOCAL
+    count = ctypes.c_int()
+    words = split("agent " + value, ctypes.byref(count))
+    if not words:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        return [words[index] for index in range(1, count.value)]
+    finally:
+        free(ctypes.cast(words, wintypes.HLOCAL))
+
+
+def migrate_launch_arguments(row):
+    """Convert a legacy UUID into the same command the old launcher used."""
+    previous = row.pop("sessionId", "")
+    directory = row.pop("sessionCwd", "")
+    profile = row.get("profile")
+    if ("arguments" not in row and profile and profile[0] in ("codex", "claude", "gemini")
+            and isinstance(previous, str)
+            and SESSION_UUID.fullmatch(previous)):
+        flag = "resume" if profile[0] == "codex" else "--resume"
+        row["arguments"] = f"{flag} {previous}"
+        if directory:
+            row["argumentCwd"] = directory
+    row.setdefault("arguments", "")
+
+
+def display_windows_directory(value):
+    if not isinstance(value, str) or "\x00" in value:
+        return ""
+    if value.upper().startswith("\\\\?\\UNC\\"):
+        value = "\\\\" + value[8:]
+    elif re.match(r"^\\\\\?\\[a-z]:[\\/]", value, re.I):
+        value = value[4:]
+    return ntpath.normpath(value) if PureWindowsPath(value).is_absolute() else ""
+
+
+def codex_record_directory(home, command_line, shell_directory):
+    """Resolve the directory of a saved local Codex resume command for display."""
+    arguments = parse_launch_arguments(command_line)
+    if "--" in arguments:
+        arguments = arguments[:arguments.index("--")]
+    if any(arg == "--remote" or arg.startswith("--remote=") for arg in arguments):
+        return ""
+    for index, arg in enumerate(arguments):
+        if arg in ("-C", "--cd"):
+            directory = arguments[index + 1] if index + 1 < len(arguments) else ""
+        elif arg.startswith("--cd="):
+            directory = arg.partition("=")[2]
+        elif arg.startswith("-C") and len(arg) > 2:
+            directory = arg[2:]
+        else:
+            continue
+        if not directory:
+            return ""
+        return display_windows_directory(ntpath.join(shell_directory, directory))
+    if "resume" not in arguments:
+        return ""
+    mode = next((match[1] for arg in reversed(arguments) if (match := CODEX_RESUME_CWD.fullmatch(arg))), "")
+    if mode == "current":
+        return display_windows_directory(shell_directory)
+    position = arguments.index("resume") + 1
+    if position >= len(arguments) or not SESSION_UUID.fullmatch(arguments[position]) or not Path(home).is_absolute():
+        return ""
+    identifier = arguments[position].lower()
+    databases = [(int(match[1]), db) for db in Path(home).glob("state_*.sqlite")
+                 if (match := re.fullmatch(r"state_(\d+)\.sqlite", db.name))]
+    for _, database in sorted(databases, reverse=True):
+        try:
+            with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=.1)) as connection:
+                record = connection.execute("SELECT cwd FROM threads WHERE id = ?", (identifier,)).fetchone()
+            if record and (directory := display_windows_directory(record[0])):
+                return directory
+        except sqlite3.Error:
+            continue
+    return ""
 
 
 def managed_launcher(text, identifier):
@@ -52,6 +151,7 @@ class WindowsDesktop:
         self.show_window = bind(user, "ShowWindowAsync", boolean, hwnd, ctypes.c_int)
         self.foreground = bind(user, "SetForegroundWindow", boolean, hwnd)
         self.active_window = bind(user, "GetForegroundWindow", hwnd)
+        self.post_message = bind(user, "PostMessageW", boolean, hwnd, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
         self.flash = bind(user, "FlashWindowEx", boolean, ctypes.POINTER(FlashInfo))
         self.set_hook = bind(user, "SetWinEventHook", handle, wintypes.DWORD, wintypes.DWORD, wintypes.HMODULE,
                              self.event_proc, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD)
@@ -120,6 +220,9 @@ class WindowsDesktop:
         info = FlashInfo(ctypes.sizeof(FlashInfo), hwnd, 2, 4, 0)  # FLASHW_TRAY
         self.flash(ctypes.byref(info))
 
+    def request_close(self, hwnd):
+        return bool(self.post_message(hwnd, 0x0010, 0, 0))  # WM_CLOSE
+
     def hooks(self, on_foreground):
         @self.event_proc
         def receive(_hook, event, hwnd, *_):
@@ -145,11 +248,13 @@ class AgentWindows:
         self.pending = {}
         self.managed = {}
         self.last_active = None
+        self.needs_write = False
         self.snapshot = []
         self.version = 0
         self.thread = None
         self.closed = False
         self.tab_cache = {}
+        self.directory_cache = {}
         self.tab_checked = 0
         if self.desktop:
             try:
@@ -157,7 +262,10 @@ class AgentWindows:
                 for row in saved:
                     if (isinstance(row, dict) and re.fullmatch(r"[0-9a-f]{32}", row.get("id", ""))
                             and isinstance(row.get("hwnd"), int) and isinstance(row.get("file"), str)
-                            and isinstance(row.get("started"), int) and self.desktop.owns(row["hwnd"], row["id"])):
+                            and isinstance(row.get("started"), int)):
+                        if "arguments" not in row or "sessionId" in row or "sessionCwd" in row:
+                            migrate_launch_arguments(row)
+                            self.needs_write = True
                         self.managed[row["id"]] = row
             except (OSError, ValueError, TypeError):
                 pass
@@ -168,14 +276,112 @@ class AgentWindows:
                 self.thread = threading.Thread(target=self.watch, daemon=True, name="agent-windows")
                 self.thread.start()
 
-    def launch(self, file, identifier):
-        handle = self.desktop.new_event(None, True, False, "Local\\" + window_marker(identifier))
-        if not handle:
-            raise ctypes.WinError(ctypes.get_last_error())
+    def launch(self, file, identifier, profile=None, restoring=False, state_token=None):
         with self.condition:
-            self.pending[identifier] = ({"id": identifier, "file": file, "started": time.time_ns() // 1_000_000},
-                                        time.monotonic() + 15, handle)
+            previous = self.managed.get(identifier)
+            if identifier in self.pending or (restoring and not (previous and previous.get("closed"))):
+                return False
+            handle = self.desktop.new_event(None, True, False, "Local\\" + window_marker(identifier))
+            if not handle:
+                raise ctypes.WinError(ctypes.get_last_error())
+            row = {"id": identifier, "file": file, "started": time.time_ns() // 1_000_000,
+                   "profile": profile, "stateToken": state_token or identifier, "arguments": ""}
+            if restoring:
+                row.update(alias=previous.get("alias", ""), started=previous["started"])
+                for key in ("title", "cwd", "arguments", "argumentCwd"):
+                    if key in previous:
+                        row[key] = previous[key]
+            self.pending[identifier] = (row, time.monotonic() + 15, handle)
         self.start()
+        return True
+
+    def state_path(self, identifier):
+        return self.registry.with_name(f".proxy-manager-window-{identifier}.json")
+
+    def shell_state(self, identifier):
+        path = self.state_path(identifier)
+        try:
+            if path.stat().st_size > 32768:
+                return {}
+            data = json.loads(path.read_text("utf-8-sig"))
+        except (OSError, ValueError):
+            return {}
+        if not isinstance(data, dict):
+            return {}
+        value = data.get("cwd")
+        if isinstance(value, str) and PureWindowsPath(value).is_absolute() and "\x00" not in value:
+            return {"cwd": value}
+        return {}
+
+    def archived(self, identifier):
+        with self.condition:
+            row = self.managed.get(identifier)
+            return row.copy() if row and row.get("closed") and identifier not in self.pending else None
+
+    def record(self, identifier):
+        with self.condition:
+            row = self.managed.get(identifier)
+            return row.copy() if row else None
+
+    def save_arguments(self, identifier, value, profile):
+        with self.condition:
+            previous = self.managed.get(identifier)
+            if not previous or identifier in self.pending:
+                return False
+            updated = dict(previous, arguments=value, profile=profile)
+            if value != previous.get("arguments"):
+                updated.pop("argumentCwd", None)
+            self.write(self.registry, [updated if key == identifier else item for key, item in self.managed.items()])
+            self.managed[identifier] = updated
+            self.directory_cache.pop(identifier, None)
+            self.publish([dict(item, arguments=value, agentCwd="", canEditArguments=True) if item["id"] == identifier else item
+                          for item in self.snapshot])
+            return True
+
+    def forget(self, identifier):
+        with self.condition:
+            row = self.managed.get(identifier)
+            if not row or identifier in self.pending:
+                return False
+            self.write(self.registry, [item for key, item in self.managed.items() if key != identifier])
+            del self.managed[identifier]
+            self.directory_cache.pop(identifier, None)
+            if self.last_active == identifier:
+                self.last_active = None
+            self.publish([item for item in self.snapshot if item["id"] != identifier])
+            self.remove_checkpoint(row)
+            return True
+
+    def remove_checkpoint(self, row):
+        token = row.get("stateToken")
+        if isinstance(token, str) and re.fullmatch(r"[0-9a-f]{32}", token):
+            try:
+                self.state_path(token).unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    def close_window(self, identifier):
+        with self.condition:
+            row = self.managed.get(identifier)
+            if not row or row.get("closed") or not self.desktop.owns(row["hwnd"], identifier):
+                return None
+            return self.desktop.request_close(row["hwnd"])
+
+    def agent_directory(self, identifier, row, now):
+        profile = row.get("profile")
+        arguments = row.get("arguments")
+        if not (profile and profile[0] == "codex" and profile[1] and arguments):
+            return ""
+        key = (profile[1], arguments, row.get("argumentCwd") or row.get("cwd", ""))
+        cached = self.directory_cache.get(identifier)
+        if cached and cached[0] == key and now < cached[1]:
+            return cached[2]
+        try:
+            directory = codex_record_directory(*key)
+        except (ValueError, OSError):
+            directory = ""
+        self.directory_cache[identifier] = (key, now + 5, directory)
+        return directory
 
     def cancel(self, identifier):
         with self.condition:
@@ -198,7 +404,7 @@ class AgentWindows:
     def rename(self, identifier, alias):
         with self.condition:
             row = self.managed.get(identifier)
-            if not row or not self.desktop.owns(row["hwnd"], identifier):
+            if not row or not (row.get("closed") or self.desktop.owns(row["hwnd"], identifier)):
                 return False
             if row.get("alias", "") != alias:
                 updated = dict(row, alias=alias)
@@ -210,7 +416,7 @@ class AgentWindows:
     def focus(self, identifier, summon):
         with self.condition:
             row = self.managed.get(identifier)
-        if not row or not self.desktop.owns(row["hwnd"], identifier):
+        if not row or row.get("closed") or not self.desktop.owns(row["hwnd"], identifier):
             return None
         hwnd = row["hwnd"]
         if self.desktop.focus(hwnd):
@@ -237,7 +443,7 @@ class AgentWindows:
     def remember_foreground(self, hwnd):
         # A quick switch back to the browser can happen between scans.
         for identifier, row in self.managed.items():
-            if row["hwnd"] == hwnd:
+            if hwnd and not row.get("closed") and row["hwnd"] == hwnd:
                 self.last_active = identifier
                 break
 
@@ -256,7 +462,7 @@ class AgentWindows:
     def scan(self):
         with self.condition:
             pending = list(self.pending)
-            tracked = [row["hwnd"] for row in self.managed.values()]
+            tracked = [row["hwnd"] for row in self.managed.values() if not row.get("closed")]
         handles = self.desktop.terminals() if pending else tracked
         titles = {hwnd: self.desktop.title(hwnd) for hwnd in handles}
         generic = {hwnd for hwnd, title in titles.items() if title.casefold() in ("", "windows terminal", "windows terminal preview")}
@@ -268,38 +474,59 @@ class AgentWindows:
         with self.condition:
             if self.closed:
                 return
-            before = set(self.managed)
+            dirty = False
             markers = {match[0]: hwnd for hwnd, title in titles.items()
                        if (match := re.search(r"ProxyDesk-Agent-[0-9a-f]{32}\b", title))}
             for identifier, (row, deadline, event) in list(self.pending.items()):
                 hwnd = markers.get(window_marker(identifier))
                 if hwnd and self.desktop.bind(hwnd, identifier):
                     self.managed[identifier] = dict(row, hwnd=hwnd)
+                    dirty = True
                     self.desktop.set_event(event)
                     self.cancel(identifier)
                 elif now >= deadline:
                     self.cancel(identifier)
+                    self.remove_checkpoint(row)
             foreground = self.desktop.active_window()
             self.remember_foreground(foreground)
             current = []
             for identifier, row in list(self.managed.items()):
                 hwnd = row["hwnd"]
-                if not self.desktop.owns(hwnd, identifier):
-                    del self.managed[identifier]
-                    continue
-                title = titles.get(hwnd, "")
-                if not title or window_marker(identifier) in title:
-                    title = row["file"].replace("\\", "/").rsplit("/", 1)[-1]
+                if not row.get("closed"):
+                    token = row.get("stateToken", identifier)
+                    updates = self.shell_state(token) if isinstance(token, str) and re.fullmatch(r"[0-9a-f]{32}", token) else {}
+                    if self.desktop.owns(hwnd, identifier):
+                        title = titles.get(hwnd, "")
+                        if title and window_marker(identifier) not in title:
+                            updates["title"] = title
+                    else:
+                        updates.update(closed=True, hwnd=0)
+                        if self.last_active == identifier:
+                            self.last_active = None
+                    if any(row.get(key) != value for key, value in updates.items()):
+                        row.update(updates)
+                        dirty = True
+                title = row.get("title") or row["file"].replace("\\", "/").rsplit("/", 1)[-1]
+                closed = bool(row.get("closed"))
                 current.append({key: row[key] for key in ("id", "file", "started")} | {
                     "title": title, "alias": row.get("alias", ""),
-                    "foreground": hwnd == foreground, "lastActive": identifier == self.last_active,
+                    "foreground": not closed and hwnd == foreground, "lastActive": identifier == self.last_active,
+                    "closed": closed, "cwd": row.get("cwd", ""), "agentCwd": self.agent_directory(identifier, row, now),
+                    "arguments": row.get("arguments", ""),
+                    "canEditArguments": bool(row.get("profile") and row["profile"][0] in WINDOW_ARGUMENT_AGENTS),
                 })
             if self.last_active not in self.managed:
                 self.last_active = None
             current.sort(key=lambda row: (row["started"], row["id"]), reverse=True)
-            if set(self.managed) != before:
+            self.needs_write = self.needs_write or dirty
+            if self.needs_write:
                 try:
                     self.write(self.registry, list(self.managed.values()))
                 except OSError:
                     pass  # The in-memory list remains available if the workspace is read-only.
+                else:
+                    self.needs_write = False
+                    for row in self.managed.values():
+                        if row.get("closed"):
+                            self.remove_checkpoint(row)
             self.publish(current)

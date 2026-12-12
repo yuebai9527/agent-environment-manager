@@ -21,6 +21,9 @@ if ($env:PROXY_DESK_AGENT_WINDOW -match '^[0-9a-f]{32}$') {
         finally { $registeredWindow.Dispose() }
     } catch {}
     try { $Host.UI.RawUI.WindowTitle = $env:PROXY_DESK_AGENT_WINDOW_LABEL } catch {}
+    if ($env:PROXY_DESK_AGENT_WINDOW_STATE) {
+        . (Join-Path $PSScriptRoot 'agent-window-session.ps1')
+    }
 }
 
 if ($IsolateAgentLogin) {
@@ -221,4 +224,13 @@ try {
     Write-Host "属地/运营商：$info（来源：myip.ipip.net）" -ForegroundColor Green
 } catch {
     Write-Host "IPIP 属地/运营商查询失败：$($_.Exception.Message)；出口 IP 已通过验证。" -ForegroundColor Yellow
+}
+
+if ($resumeWindow.launchArgs.Count) {
+    if ($IsolateAgentLogin -or $AgentName -eq 'antigravity') {
+        $agentDirectory = if ($resumeWindow.argumentCwd) { $resumeWindow.argumentCwd } else { $resumeWindow.cwd }
+        Invoke-ProxyDeskSavedAgent -Name $AgentName -Arguments $resumeWindow.launchArgs -Directory $agentDirectory
+    } else {
+        Write-Warning 'Saved launch arguments require an isolated Agent launcher.'
+    }
 }
