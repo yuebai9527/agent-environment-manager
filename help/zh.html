@@ -1,0 +1,151 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AI环境管理器使用帮助</title>
+  <link rel="icon" href="/static/img/ai-environment-manager.ico" sizes="any">
+  <link rel="stylesheet" href="/static/css/help.css">
+</head>
+<body>
+  <header class="help-header"><a href="/">← 返回工作台</a><a href="/help/en" lang="en">English</a></header>
+  <main>
+    <h1>AI环境管理器使用帮助</h1>
+    <p>从添加 SOCKS 出口节点，到让指定终端走这个出口，再到为 Claude Code、Codex 或 Gemini CLI 建立独立登录目录。</p>
+    <nav class="toc" aria-label="帮助目录">
+      <a href="#terms">关键名词</a><a href="#start">启动与状态</a><a href="#node">新增节点</a><a href="#entry">管理入口</a>
+      <a href="#apply">保存、应用与测试</a><a href="#agent">Agent 脚本</a><a href="#restore">备份与恢复</a><a href="#browser">置空与还原浏览器</a><a href="#troubleshoot">故障排查</a>
+    </nav>
+    <p class="note">截图取自隔离的示例工作台。示例 IP 和凭据仅供演示，连接状态和测试结果为演示数据。打开帮助页只会读取文档和图片。</p>
+
+    <section id="terms">
+      <h2>关键名词</h2>
+      <p><strong>流量路径</strong>　应用或终端 → 本机 Xray 入口 → 上游代理 → SOCKS 出口节点 → 目标网站。</p>
+      <dl>
+        <dt>SOCKS 节点、出口 IP、上游端口</dt>
+        <dd>SOCKS 节点是远端代理，可用 IP 或域名、端口及可选的用户名和密码连接。IP 节点以填写的 IP 核对出口，域名节点检查连通性并显示实际出口。上游端口属于远端节点，例如 <code>1080</code>。</dd>
+        <dt>本地入口、普通 SOCKS、终端入口</dt>
+        <dd>本地入口是应用连接的 <code>127.0.0.1:端口</code>。普通 SOCKS 入口只提供一个 SOCKS 端口。终端入口提供一对端口，例如 SOCKS <code>20010</code>、HTTP <code>20011</code>，两者都路由到同一个出口节点，可按需生成 Agent 启动 BAT。</dd>
+        <dt>HTTP 代理与 HTTPS_PROXY</dt>
+        <dd><code>HTTPS_PROXY</code> 指定访问 HTTPS 目标时使用的代理；值的协议描述客户端到代理的连接方式。对于本工作台的 HTTP 入口，使用 <code>HTTPS_PROXY=http://127.0.0.1:20011</code>。支持 HTTP CONNECT 的客户端会通过这个入口建立隧道，之后与目标网站建立 TLS。不要把 HTTP 代理 URL 指向 SOCKS 端口。</dd>
+        <dt>上游代理、Xray 进程、管理服务</dt>
+        <dd>上游代理为远端 SOCKS 节点提供第一跳，示例使用 v2rayN 的 <code>127.0.0.1:10808</code>。项目的 Xray 进程读取 <code>chain-new.json</code>，负责入口监听、路由和转发。管理服务提供网页、编辑和校验功能，默认在 <code>127.0.0.1:18765</code>，可独立关闭。</dd>
+        <dt>本地解析与代理解析</dt>
+        <dd>本地解析由客户端先把域名转成 IP，再请求代理连接，例如 curl 使用 <code>socks5://</code>。代理解析把域名交给代理处理，例如支持 <code>socks5h://</code> 的客户端。网页的 SOCKS 测试使用 <code>socks5://</code>，HTTP 和 SOCKS 均通过后，只能确认此次请求的连接和出口，不能据此推断其他应用的 DNS 行为。</dd>
+        <dt>Agent 配置目录</dt>
+        <dd>保存某个 CLI 实例的配置及登录凭据。Agent BAT 为新终端设置专用变量，同时设置代理环境，再由您手动运行 CLI。一个配置目录可以重复使用，同一台机器上的不同配置目录可各自登录。</dd>
+      </dl>
+    </section>
+
+    <section id="start">
+      <h2>启动工作台与查看状态</h2>
+      <ol>
+        <li>准备 Windows Terminal、Python 3.11 或更高版本、本机 Xray 和提供 SOCKS5 或混合端口的代理软件。新安装可复制 <code>chain-new.example.json</code> 为 <code>chain-new.json</code>，将示例节点替换为自己可用的 SOCKS 节点。已有用户沿用当前配置即可。</li>
+        <li>运行项目中的 <code>z-run-proxy-manager.bat</code>。浏览器默认打开 <code>http://127.0.0.1:18765/</code>。想核对进程或端口，点<strong>刷新状态</strong>。</li>
+        <li>看顶部状态卡。「已监听」表示检测到本地端口。「待应用」表示磁盘配置已更新，运行进程还需重新加载。要确认实际外网连通性，点击节点地址旁的<strong>测试连接</strong>图标。</li>
+        <li>点击 Agent 环境名称可打开对应目录。脚本旁的文件夹按钮可打开脚本所在目录。关闭管理器后，运行中的代理链会继续工作。</li>
+      </ol>
+      <p>切换上游时，点顶部的<strong>上游代理 → 配置</strong>并选择代理软件。管理器会保留已检测到的当前端口，切换软件时自动选择一个可用端口。展开<strong>高级设置</strong>可以指定端口或独立的 <code>xray.exe</code>。点击<strong>测试联网</strong>查看出口 IP、属地、运营商和延时。保存后点<strong>应用并重启链路</strong>生效。</p>
+      <p>点击上游卡片的图标或「上游代理」可打开识别到的图形客户端。旁边的文件夹按钮可打开应用所在目录。</p>
+      <p>点上游卡片上的<strong>测试</strong>即可测试当前配置。测试期间可继续操作页面，卡片会保存这个地址和端口的上次结果和时间。识别到 v2rayN 的 Xray 节点时，左侧是 v2rayN 测试联网时自动选择的出口，右侧固定测试选中的节点。两条结果都显示出口 IP、属地和延时。</p>
+      <figure><img src="/help/screenshots/overview.png" alt="管理器首页，左侧为导航，顶部为代理链及上游状态" loading="lazy"><figcaption>工作台首页可以查看节点、监听状态和待应用提示。</figcaption></figure>
+    </section>
+
+    <section id="node">
+      <h2>新增、编辑和删除 SOCKS 节点</h2>
+      <p>首页每个节点的<strong>复制节点</strong>按钮会复制上游的 <code>地址:端口:账号:密码</code>。<strong>本地入口</strong>列的<strong>复制</strong>按钮则复制相邻的本地 SOCKS 或 HTTP 端口信息。</p>
+      <ol>
+        <li>进入<strong>SOCKS 节点 → 新增节点</strong>。在<strong>快速导入</strong>粘贴 <code>socks.example.com:1080:demo-user:demo-password</code> 并点<strong>解析</strong>，或逐项填写。IPv4 可直接填入，IPv6 用 <code>[2001:db8::10]:1080:USER:PWD</code>。密码可以包含冒号，无需认证时将两项凭据同时留空。</li>
+        <li>可填写<strong>备注</strong>，保存后可通过搜索找到节点。</li>
+        <li>点<strong>保存配置</strong>。工作台会校验和备份配置，并自动分配一个 SOCKS5 端口和一个 HTTP 端口。</li>
+      </ol>
+      <figure><img src="/help/screenshots/add-node.png" alt="新增节点弹窗，已填写示例上游地址、端口和备注" loading="lazy"><figcaption>新增时填写上游节点信息和备注。代理密码可以直接核对，本地端口在保存时自动分配。</figcaption></figure>
+      <p>节点行的<strong>编辑</strong>会更新代理配置。<strong>删除</strong>会移除该节点及其入口和路由。已有 Agent BAT 保留在原位置。</p>
+    </section>
+
+    <section id="entry">
+      <h2>管理本地入口和 Agent 启动脚本</h2>
+      <ol>
+        <li>新增节点后，在<strong>本地地址与端口</strong>列查看自动分配的两个端口。旧节点缺少 HTTP 时，点击 HTTP 旁的加号。本机免认证的 SOCKS5 入口可直接补一个 HTTP 端口。已有入口需要认证或绑定其他地址时，可以另建一组本机端口。</li>
+        <li>点 SOCKS5 或 HTTP 端口旁的铅笔，可以单独修改该端口。在<strong>Agent 启动脚本</strong>列点击加号生成 BAT，点击带终端图标的文件名运行，点击编辑器图标编辑，点击文件夹图标打开目录。悬停或键盘聚焦文件名可查看绝对路径。</li>
+        <li>应用配置后，运行已生成的 Agent BAT。绿色 <code>Proxy: verified exit</code> 表示出口通过验证，红色 <code>Proxy ERROR</code> 提示检查连接或出口 IP。</li>
+      </ol>
+      <figure><img src="/help/screenshots/entries.png" alt="SOCKS 节点页中的序号、备注、本地地址和 Agent 启动脚本" loading="lazy"><figcaption>悬停在图标上可查看操作名称。每个入口的本地端口、关联环境和 Agent 脚本并排显示。</figcaption></figure>
+      <p>在节点行内点击端口旁的<strong>复制</strong>，就能把 <code>地址:端口:账号:密码</code> 粘贴到本机其他软件。无需认证时，末尾两个字段留空，例如 <code>127.0.0.1:20010::</code>。在目标软件中选择与按钮对应的 SOCKS5 或 HTTP 协议。</p>
+      <p>Agent BAT 调用 <code>use-proxy-new.ps1</code> 检查本地端口和出口 IP，然后查询 IPIP 属地和运营商。</p>
+    </section>
+
+    <section id="apply">
+      <h2>保存、应用与测试连接</h2>
+      <ol>
+        <li><strong>保存配置</strong>只写磁盘文件。当前链路仍按原先加载的配置运行。页面顶部的待应用提醒会随滚动保持可见，可以在完成多项修改后一次应用。</li>
+        <li>确认可短暂中断连接，再点<strong>应用并重启链路 → 确认执行</strong>。工作台停止并启动当前项目的 <code>chain-new</code> 代理链，上游代理继续运行。</li>
+        <li>状态就绪后，点击节点地址旁的<strong>测试连接</strong>图标。SOCKS5 和 HTTP 分别标出测试结果，测到的延时显示在对应端口的复制按钮右侧。地址下方显示实际出口、属地和运营商。实测出口一致时，国旗显示在节点地址前。不同出口的国旗分别显示在结果旁。搜索可匹配这些结果，例如「首尔 kt.com」。测试期间仍可操作其他节点，刷新后仍可查看上次结果。</li>
+        <li>列表顶部可按实际出口国家／地区和测试状态筛选，两项可与搜索一起使用。<strong>复测失败</strong>只处理当前列表中上次测试失败的节点，完成后会更新结果。配置变更前的记录可通过「旧结果」筛选。</li>
+      </ol>
+      <figure><img src="/help/screenshots/apply.png" alt="应用并重启链路的确认对话框，提示当前连接会短暂中断" loading="lazy"><figcaption>应用确认框出现时，还可以取消。确认执行才会重启链路。</figcaption></figure>
+      <figure><img src="/help/screenshots/connection-test.png" alt="HTTP 和 SOCKS 均通过的示例结果，两项实际出口与预期出口相同" loading="lazy"><figcaption>模拟测试结果展示了应核对的项目，示例 IP 无法用于实际连通性测试。</figcaption></figure>
+    </section>
+
+    <section id="agent">
+      <h2>管理 Agent 环境和多 IP 启动脚本</h2>
+      <ol>
+        <li>打开<strong>Agent 环境</strong>，点<strong>新建环境</strong>。选择厂商和父目录，核对自动生成的子目录后创建。</li>
+        <li>点<strong>登记已有环境</strong>，用 Windows 选择器选目录或导入 Agent BAT。确认前核对自动识别出的厂商和环境目录。导入 BAT 只登记环境，脚本里的 IP 和端口不会用于登记。</li>
+        <li>在环境行点<strong>生成 BAT</strong>，勾选一个或多个终端入口，再核对 IP、端口和预计脚本名。也可以从<strong>SOCKS 节点</strong>页直接选择已有环境。</li>
+        <li>点击 BAT 文件名打开终端，核对青色 Agent 路径和绿色出口信息。首次使用时登录目标账号。同一环境的 BAT 共用目录及其登录，分别使用各自入口的代理。</li>
+        <li>点击环境名可打开环境目录。通过<strong>查看脚本</strong>检查入口是否变更，也可运行、编辑 BAT 或打开其目录。<strong>移除记录</strong>需要确认，环境目录、凭据和 BAT 都会保留。</li>
+      </ol>
+      <p>顶部的<strong>设置终端</strong>和<strong>设置编辑器</strong>分别显示当前使用的程序图标，悬停可查看 EXE 的绝对路径。打开设置也会预填该路径。可以选择本机的 <code>wt.exe</code> 或编辑器 EXE。点击<strong>恢复默认</strong>后保存，即可重新使用默认的 Windows Terminal 或记事本。</p>
+      <figure><img src="/help/screenshots/agent-registration.png" alt="登记已有环境弹窗，选择 BAT 后预览识别出的厂商和环境目录" loading="lazy"><figcaption>先核对识别结果，再确认登记。</figcaption></figure>
+      <figure><img src="/help/screenshots/agent.png" alt="批量生成 Agent 脚本，选择多个终端入口并预览 BAT 文件名" loading="lazy"><figcaption>为一个环境选中两个 IP。生成后，两个脚本都使用同一个环境目录。</figcaption></figure>
+      <dl>
+        <dt>Claude Code · <code>claude</code></dt>
+        <dd>使用 <code>CLAUDE_CONFIG_DIR</code> 指向输入目录，准备 <code>settings.json</code>，选择 claude.ai 登录。生成 BAT 当前将 <code>BROWSER</code> 设为 <code>Z:\Program Files\Google\Chrome\Application\chrome.exe</code>。路径不可用时，按 CLI 提示手动处理登录链接。</dd>
+        <dt>Codex · <code>codex</code></dt>
+        <dd>使用 <code>CODEX_HOME</code>，在 <code>config.toml</code> 中指定 ChatGPT 登录和文件凭据，登录后使用该目录的 <code>auth.json</code>。</dd>
+        <dt>Gemini CLI · <code>gemini</code></dt>
+        <dd>使用 <code>GEMINI_CLI_HOME</code> 指向父目录，实际配置及凭据在其 <code>.gemini</code> 子目录中。BAT 设置 <code>BROWSER=www-browser</code> 和 <code>NO_BROWSER=true</code>，首次登录按终端提示手动打开链接、完成授权。</dd>
+      </dl>
+      <p><strong>Antigravity CLI（agy）</strong>归入<strong>Windows 当前环境</strong>。环境页显示默认配置目录 <code>%USERPROFILE%\.gemini\antigravity-cli</code>，可直接打开。打开 BAT 并验证代理后运行 <code>agy</code>。<a href="https://antigravity.google/docs/cli/using/" rel="noopener noreferrer">Google 配置文档</a></p>
+      <p><strong>Antigravity ACP（独立登录）</strong>适合需要分别登录多个账号的场景。为每个账号生成自己的目录和 BAT。打开对应 BAT，代理校验通过后运行 <code>agy-acp-login</code>。把生成结果中的 <code>command</code> 和 <code>args</code> 配给支持 ACP 的客户端。登录凭据保存在该目录的 <code>antigravity-acp/antigravity-oauth-token</code> 中。Windows 版需要 agy 1.5.25 或更新版本。</p>
+      <p>配置目录隔离适用于前面三个 CLI 的本地登录文件。浏览器仍使用您打开的浏览器配置文件，授权时请核对网页所选账号。旧 Agent BAT 保留生成时的端口和 IP，节点或入口发生变化后，重新生成脚本。</p>
+    </section>
+
+    <section id="restore">
+      <h2>查看备份与恢复</h2>
+      <ol>
+        <li>打开<strong>备份与恢复</strong>，根据时间和原因找到要恢复的版本。若是一次编辑导致故障，选择「修改或新增节点之前」或对应入口编辑之前的备份。</li>
+        <li>点该行的<strong>恢复备份</strong>，核对备份标识后确认。工作台先备份当前文件，再恢复选中的配置与受管理脚本。</li>
+        <li>检查节点和入口。确认需要让运行链路加载恢复版时，再<strong>应用并重启链路</strong>，然后测试连接。</li>
+      </ol>
+      <figure><img src="/help/screenshots/restore.png" alt="恢复备份确认弹窗，显示备份标识并提示恢复后需要再次应用" loading="lazy"><figcaption>「应用重启之前」保存的是当时磁盘上的文件。撤销最近一次编辑时，应选择编辑之前的备份。</figcaption></figure>
+      <p>备份目录是项目中的 <code>backups</code>，包含节点认证信息。独立 Agent BAT 和登录目录单独保存。</p>
+    </section>
+
+    <section id="browser">
+      <h2>置空和还原 Windows 默认浏览器</h2>
+      <ol>
+        <li>点<strong>拦截其他应用拉起浏览器</strong>。工作台保存当前用户的 HTTP / HTTPS 关联，注册 <strong>Proxy Desk NullBrowser</strong>，并打开 Windows 默认应用设置。在系统设置中，将两个协议的默认应用选为 Proxy Desk NullBrowser。Windows 10 可进入「按协议指定默认应用」，Windows 11 可在默认应用页搜索对应协议。</li>
+        <li>回到工作台核对状态。「已置空」表示两个协议均已切换，「部分置空」表示还有一个待切换。之后，交给系统默认浏览器的网页链接会静默处理。直接启动特定浏览器或使用内嵌网页的程序仍可打开网页。</li>
+        <li>点<strong>打开链接日志</strong>，在本机文本编辑器中查看记录。被拦截的链接会记录时间与完整 URL。日志位于 <code>%LOCALAPPDATA%\ProxyDesk\NullBrowser\urls.txt</code>，达到大小上限后保留一份 <code>urls.previous.txt</code>。网址可能带有登录凭据，请谨慎分享日志。</li>
+        <li>有协议指向 NullBrowser 时，原按钮会变成<strong>还原浏览器</strong>，状态区会突出显示「已置空」或「部分置空」。按弹窗列出的应用在 Windows 设置中恢复 HTTP 和 HTTPS，工作台会重新读取两项关联。</li>
+      </ol>
+      <p>置空后，可手动打开 Chrome 或 Edge，再在地址栏输入启动窗口显示的本地工作台地址。也可直接运行项目内的 <code>z-open-browser-restore-settings.bat</code> 打开 Windows 默认应用设置。</p>
+    </section>
+
+    <section id="troubleshoot">
+      <h2>故障排查</h2>
+      <dl>
+        <dt>打开终端时提示禁止运行 PowerShell 脚本</dt><dd>用运行 BAT 的同一个 Windows 账号打开管理器。检测到可修复的问题时，侧栏会显示<strong>修复脚本运行限制</strong>。查看影响范围，确认列出的脚本来自可信版本，再点<strong>一键修复</strong>。关闭报错窗口后双击原 BAT。如果执行策略由组策略管理，请联系管理员。</dd>
+        <dt>工作台打不开</dt><dd>查看启动窗口是否提示 Python 缺失或端口冲突。默认地址为 <code>http://127.0.0.1:18765/</code>；指定了 <code>--port</code> 时使用对应端口。</dd>
+        <dt>配置校验失败或端口被占用</dt><dd>查看错误详情，核对 Xray 程序位置、IP、端口和路由。端口应为 1–65535，配置中不能重复。可在上游代理配置中核对 Xray 路径。</dd>
+        <dt>端口已监听但无法联网</dt><dd>先测试上游代理的联网状态，再通过对应入口测试连接，检查远端 SOCKS 节点地址及认证。重启失败时查看项目中的 <code>chain-new.err.log</code>。</dd>
+        <dt>实际出口与预期不一致</dt><dd>核对终端脚本的端口、入口关联节点和待应用状态。如果刚变更节点或端口，请检查是否仍在使用旧 Agent BAT。</dd>
+        <dt>目录或脚本已存在</dt><dd>在生成弹窗修改目录末级名称，观察预览，选一个未使用的名称。若要使用已配置的那个账号，直接打开原 BAT。</dd>
+        <dt>Gemini 提示项目认证覆盖</dt><dd>项目中的 <code>.env</code> 或 <code>.gemini/settings.json</code> 可能指定了另一种认证方式。请在不带该认证覆盖的工作目录运行隔离命令。</dd>
+      </dl>
+    </section>
+  </main>
+</body>
+</html>

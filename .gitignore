@@ -1,0 +1,34 @@
+# Local configuration and credentials
+/chain-new.json
+/chain-new.xray-path
+/chain-new.json.bak
+/agent-homes.json
+/node-notes.json
+/agent-environments.json
+/agent-script-apps.json
+/upstream-test-results.json
+.env
+.env.*
+
+# Generated launchers and runtime data
+/AI环境管理器.lnk
+/Agent环境管理器.lnk
+/startWtByProxyBat/
+/startWtByProxy-*.bat
+/agent-profiles/
+/backups/
+*.log
+*.pid
+.proxy-manager-*
+
+# Python cache and environments
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Local tools and editor files
+.vscode/
+.idea/
+.mcp.json
+.claude/

@@ -1,0 +1,43 @@
+:root {
+  font-family: "Segoe UI", "Microsoft YaHei", sans-serif;
+  background: #f2f5f9;
+  color: #152238;
+  line-height: 1.7;
+}
+* { box-sizing: border-box; }
+body { margin: 0; }
+a { color: #255bdf; }
+a:focus-visible { outline: 3px solid #90b2ff; outline-offset: 3px; }
+.help-header {
+  position: sticky;
+  top: 0;
+  display: flex;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 12px max(18px, calc((100% - 1000px) / 2));
+  background: #101d34;
+  z-index: 1;
+}
+.help-header a { color: #e1eaff; }
+main { width: min(1000px, calc(100% - 32px)); margin: 30px auto 60px; }
+h1 { font-size: clamp(1.6rem, 4vw, 2.4rem); margin: 0; }
+h2 { margin-top: 0; line-height: 1.3; }
+h3 { line-height: 1.4; margin-bottom: 0.4em; }
+section, .toc {
+  background: white;
+  border: 1px solid #e2e8f1;
+  border-radius: 12px;
+  padding: clamp(16px, 4vw, 32px);
+  margin: 20px 0;
+  scroll-margin-top: 64px;
+}
+.toc { display: flex; flex-wrap: wrap; gap: 10px 22px; }
+ol, ul { padding-left: 1.5em; }
+li { margin: 0.4em 0; }
+dt { font-weight: 700; margin-top: 0.8em; }
+dd { margin-left: 0; }
+figure { margin: 20px 0; }
+figure img { display: block; width: 100%; height: auto; border: 1px solid #dbe4ef; border-radius: 8px; }
+figcaption { font-size: 0.9rem; color: #52637b; margin-top: 7px; }
+code { font-family: Consolas, monospace; overflow-wrap: anywhere; }
+.note { padding: 10px 14px; background: #fff7e7; border-left: 3px solid #dca357; }

@@ -1,0 +1,1418 @@
+"""Run with: python -m unittest -v test_proxy_manager.py.
+
+All edits use temporary copies. Live config and live Xray are never restarted.
+"""
+import copy
+import base64
+import ctypes
+import importlib.util
+import json
+import re
+from pathlib import Path
+import shutil
+import os
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import tomllib
+import unittest
+import uuid
+from unittest.mock import patch
+import urllib.error
+import urllib.request
+
+import antigravity_acp
+import null_browser
+
+SPEC = importlib.util.spec_from_file_location("proxy_manager", Path(__file__).with_name("proxy-manager.py"))
+pm = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(pm)
+
+
+class ManagerTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="proxy-manager-test-")
+        self.root = Path(self.temp.name)
+        for name in ["start-chain-new.bat", "stop-chain-new.bat", "use-proxy-new.ps1", "agent-login-isolation.ps1"]:
+            shutil.copyfile(pm.ROOT / name, self.root / name)
+        # Fixed synthetic fixture: tests must not depend on the user's current nodes/credentials.
+        config = {"log": {"loglevel": "warning"}, "inbounds": [], "outbounds": [], "routing": {"rules": []}}
+        for index, host in enumerate(("192.0.2.31", "198.51.100.32", "203.0.113.33"), 1):
+            config["outbounds"].append({"tag": f"out-{index}", "protocol": "socks",
+                "settings": {"servers": [{"address": host, "port": 1080, "users": [{"user": "fixture-user", "pass": "fixture-password"}]}]},
+                "streamSettings": {"sockopt": {"dialerProxy": "v2rayn"}}})
+            config["inbounds"].append({"tag": f"in-{index}", "listen": "127.0.0.1", "port": 20000 + index, "protocol": "socks", "settings": {"udp": True}})
+            config["routing"]["rules"].append({"type": "field", "inboundTag": [f"in-{index}"], "outboundTag": f"out-{index}"})
+        config["outbounds"].append({"tag": "v2rayn", "protocol": "socks", "settings": {"servers": [{"address": "127.0.0.1", "port": 10808}]}})
+        for index, base in ((2, 20010), (3, 20012)):
+            socks_tag, http_tag = f"in-term-{index}-socks", f"in-term-{index}-http"
+            config["inbounds"].extend([
+                {"tag": socks_tag, "listen": "127.0.0.1", "port": base, "protocol": "socks", "settings": {"udp": True}},
+                {"tag": http_tag, "listen": "127.0.0.1", "port": base + 1, "protocol": "http", "settings": {}}])
+            config["routing"]["rules"].append({"type": "field", "inboundTag": [socks_tag, http_tag], "outboundTag": f"out-{index}"})
+        (self.root / pm.CONFIG).write_bytes(pm.encode_json(config))
+        self.manager = pm.Manager(self.root, profile_base=self.root / pm.PROFILE_DIRECTORY)
+        self.initial = (self.root / pm.CONFIG).read_bytes()
+
+    def tearDown(self):
+        self.manager.agent_windows.close()
+        self.temp.cleanup()
+
+    def mutate(self, action, **payload):
+        return self.manager.mutate(action, {"revision": self.manager.revision(), **payload})
+
+    def new_node(self, **extra):
+        payload = {"host": "192.0.2.77", "port": 1080, "username": "test-user", "password": "test:password"}
+        payload.update(extra)
+        return self.mutate("save-node", **payload)
+
+    def test_import_ipv4_ipv6_and_colon_password(self):
+        self.assertEqual(pm.parse_node_line("192.0.2.1:1080:u:p:more")["password"], "p:more")
+        self.assertEqual(pm.parse_node_line("[2001:db8::1]:1080:u:p")["host"], "2001:db8::1")
+        for line in ("hello", "192.0.2.1:0:u:p", "bad host:1080:u:p"):
+            with self.assertRaises(pm.ManagerError):
+                pm.parse_node_line(line)
+
+    def test_first_run_creates_only_an_empty_direct_configuration(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            manager = pm.Manager(root, profile_base=root / "profiles")
+            manager.initialize_config()
+            starter = manager.load()
+            self.assertEqual(starter["inbounds"], [])
+            self.assertEqual(starter["outbounds"], [{"tag": pm.UPSTREAM_TAG, "protocol": "freedom"}])
+            self.assertTrue(manager.fresh_config)
+            manager.profile_base = root / "new" / "profiles"
+            preview = manager.manage_agent_environment({"operation": "preview-create", "agent": "codex",
+                                                        "parent": str(manager.profile_base),
+                                                        "revision": manager.revision()})
+            manager.manage_agent_environment({"operation": "create", "agent": "codex",
+                                              "parent": str(manager.profile_base),
+                                              "expectedHome": preview["home"], "revision": manager.revision()})
+            self.assertTrue((manager.profile_base / ".codex-1" / "config.toml").is_file())
+            (root / pm.CONFIG).write_bytes(self.initial)
+            manager.initialize_config()
+            self.assertEqual((root / pm.CONFIG).read_bytes(), self.initial)
+
+    def test_credentials_are_only_returned_by_explicit_operations(self):
+        with patch.object(self.manager, "runtime", return_value={}):
+            state = self.manager.state()
+        self.assertTrue(all("password" not in node and "username" not in node for node in state["nodes"]))
+        self.assertEqual(self.manager.node_credentials({"id": "out-1"}),
+                         {"username": "fixture-user", "password": "fixture-password"})
+        entry = next(item for item in state["entries"] if item["id"] == "in-term-2-socks")
+        self.assertEqual(entry["localEndpoints"], {"socks": True, "http": True})
+        self.assertEqual(self.manager.local_endpoint({"id": entry["id"], "protocol": "http"}),
+                         {"text": "127.0.0.1:20011::"})
+
+    def test_domain_can_be_imported_saved_and_tested_with_different_exits(self):
+        parsed = pm.parse_node_line("Proxy-Codex-Edge.Example.test:1080:demo:pass:part")
+        self.assertEqual(parsed, {"host": "proxy-codex-edge.example.test", "port": 1080,
+                                  "username": "demo", "password": "pass:part"})
+        self.assertEqual(pm.upstream_address("例子.example"), "xn--fsqu00a.example")
+        for host in ("https://proxy.example.test", "proxy.example.test:1080", "10.999.1.2",
+                     "proxy.example.test&echo", "fe80::1%fake&echo", "-proxy.example.test"):
+            with self.assertRaisesRegex(pm.ManagerError, "invalid_host"):
+                pm.upstream_address(host)
+
+        self.mutate("save-node", **parsed)
+        model = self.manager.model()
+        node = next(n for n in model["nodes"] if n["host"] == parsed["host"])
+        entry = next(e for e in model["entries"] if e["nodeId"] == node["id"] and e["kind"] == "terminal")
+        self.assertEqual(entry["launcherStem"], "startWtByProxy-proxy-codex-edge.example.test")
+        self.assertFalse((self.root / f'{entry["launcherStem"]}.bat').exists())
+        script = Path(self.generate(entry)["path"])
+        self.assertIn(b"-DynamicExit -VerifySocks", script.read_bytes())
+        self.assertNotIn(b"-ExpectedExitIp", script.read_bytes())
+        with (patch.object(self.manager, "runtime", return_value={"pending": False, "running": True}),
+              patch.object(pm, "run_process", side_effect=[
+                  "203.0.113.20", "203.0.113.21", "当前 IP：203.0.113.21 来自于：HTTP ISP",
+                  "当前 IP：203.0.113.20 来自于：SOCKS ISP"])):
+            result = self.manager.test_entry({"id": entry["id"], "revision": self.manager.revision()})
+        self.assertEqual(result["SOCKS"], {"ip": "203.0.113.20", "expected": None, "ok": True})
+        self.assertEqual(result["HTTP"], {"ip": "203.0.113.21", "expected": None, "ok": True})
+        self.assertEqual(result["locations"], {
+            "203.0.113.20": {"location": "SOCKS ISP"}, "203.0.113.21": {"location": "HTTP ISP"}})
+
+    def test_lan_address_used_in_copy_and_test_with_shared_exit(self):
+        config = self.manager.load()
+        for inbound in config["inbounds"]:
+            if inbound["tag"].startswith("in-term-2-"):
+                inbound["listen"] = "192.168.1.20"
+        (self.root / pm.CONFIG).write_bytes(pm.encode_json(config))
+        model = self.manager.model()
+        entry = next(e for e in model["entries"] if e["id"] == "in-term-2-socks")
+        self.assertEqual(entry["localHost"], "192.168.1.20")
+        self.assertEqual(entry["localEndpoints"]["socks"], "192.168.1.20:20010::")
+        node = self.manager.choose(model["nodes"], entry["nodeId"])
+        content, _ = self.manager.agent_launcher(entry, node, "antigravity", "")
+        self.assertIn(b'-ProxyHost "192.168.1.20"', content)
+        with (patch.object(self.manager, "runtime", return_value={"pending": False, "running": True}),
+              patch.object(pm, "run_process", side_effect=[
+                  "198.51.100.32\n\n0.123456", "198.51.100.32\n0.258900", "当前 IP：198.51.100.32 来自于：Demo ISP"]) as run):
+            result = self.manager.test_entry({"id": entry["id"], "revision": self.manager.revision()})
+        self.assertEqual(result["locations"], {"198.51.100.32": {"location": "Demo ISP"}})
+        self.assertEqual((result["SOCKS"]["latencyMs"], result["HTTP"]["latencyMs"]), (123, 259))
+        commands = [call.args[0] for call in run.call_args_list]
+        self.assertTrue(all(r"\n%{time_starttransfer}" in cmd for cmd in commands[:2]))
+        self.assertEqual([cmd[3] for cmd in commands], [
+            "socks5://192.168.1.20:20010", "http://192.168.1.20:20011", "http://192.168.1.20:20011"])
+
+    def test_local_endpoint_copy_uses_inbound_credentials_and_ports(self):
+        config = self.manager.load()
+        by_tag = {item["tag"]: item for item in config["inbounds"]}
+        by_tag["in-term-2-socks"]["settings"] = {
+            "auth": "password", "accounts": [{"user": "local-socks", "pass": "socks:secret"}]}
+        by_tag["in-term-2-http"]["settings"] = {
+            "users": [{"user": "local-http", "pass": "http-secret"}]}
+        by_tag["in-2"]["settings"]["accounts"] = [{"user": "ignored", "pass": "no-auth"}]
+        entries = {entry["id"]: entry for entry in self.manager.model(config)["entries"]}
+        self.assertEqual(entries["in-term-2-socks"]["localEndpoints"], {
+            "socks": "127.0.0.1:20010:local-socks:socks:secret",
+            "http": "127.0.0.1:20011:local-http:http-secret"})
+        self.assertEqual(entries["in-2"]["localEndpoints"], {"socks": "127.0.0.1:20002::"})
+        self.assertEqual(entries["in-term-3-socks"]["localEndpoints"], {
+            "socks": "127.0.0.1:20012::", "http": "127.0.0.1:20013::"})
+
+    def test_state_orders_new_nodes_and_entries_first_even_after_edit(self):
+        self.new_node()
+        self.new_node(host="192.0.2.88")
+        self.mutate("save-node", id="out-1", host="192.0.2.99", port=1080)
+        with patch.object(self.manager, "runtime", return_value={}):
+            state = self.manager.state()
+        self.assertEqual([node["host"] for node in state["nodes"][:2]],
+                         ["192.0.2.88", "192.0.2.77"])
+        self.assertEqual(state["nodes"][-1]["host"], "192.0.2.99")
+        newest_id = state["nodes"][0]["id"]
+        self.assertEqual([entry["nodeId"] for entry in state["entries"][:2]],
+                         [newest_id, newest_id])
+        self.assertEqual(state["entries"][-1]["id"], "in-1")
+
+    def test_backups_sort_by_creation_time_and_break_legacy_second_ties(self):
+        self.manager.backups.mkdir()
+        cases = [
+            ("20261129-120000-ffffffff", "2026-11-29T12:00:00", 1),
+            ("20261129-120000-00000000", "2026-11-29T12:00:00", 2),
+            ("20261129-120000-11111111", "2026-11-29T12:00:00.500000", 3),
+        ]
+        for backup_id, created, order in cases:
+            folder = self.manager.backups / backup_id
+            folder.mkdir()
+            manifest = folder / "manifest.json"
+            manifest.write_bytes(pm.encode_json({"created": created, "label": "save-node", "files": {}}))
+            tick = 1_700_000_000_000_000_000 + order * 1_000_000
+            os.utime(manifest, ns=(tick, tick))
+        self.assertEqual([record["id"] for record in self.manager.backup_list()],
+                         [case[0] for case in reversed(cases)])
+
+    def test_terminal_working_directory_preserves_following_arguments(self):
+        parse = ctypes.windll.shell32.CommandLineToArgvW
+        parse.argtypes = [ctypes.c_wchar_p, ctypes.POINTER(ctypes.c_int)]
+        parse.restype = ctypes.POINTER(ctypes.c_wchar_p)
+        free = ctypes.windll.kernel32.LocalFree
+        free.argtypes = [ctypes.c_void_p]
+        free.restype = ctypes.c_void_p
+        directory = "C:\\proxy configs\\chain\\"
+        model = self.manager.model()
+        for entry in (item for item in model["entries"] if item["kind"] == "terminal"):
+            node = self.manager.choose(model["nodes"], entry["nodeId"])
+            content, _ = self.manager.agent_launcher(entry, node, "antigravity", "")
+            command = next(line for line in content.decode("ascii").splitlines() if line.startswith("wt.exe "))
+            count = ctypes.c_int()
+            argv = parse(command.replace("%~dp0", directory), ctypes.byref(count))
+            self.assertTrue(argv)
+            try:
+                arguments = [argv[i] for i in range(count.value)]
+            finally:
+                free(argv)
+            self.assertEqual(arguments[2], directory + "..")
+            self.assertEqual(arguments[3], "powershell")
+            self.assertEqual(arguments[arguments.index("-File") + 1], directory + "..\\use-proxy-new.ps1")
+
+    def test_terminal_script_repair_requires_current_confirmation_and_respects_group_policy(self):
+        observed = {
+            "account": "TEST\\User",
+            "effective": "Restricted",
+            "scopes": {"MachinePolicy": "Undefined", "UserPolicy": "Undefined"},
+            "marked": ["use-proxy-new.ps1", "other.ps1"],
+        }
+        with patch.object(pm, "powershell", side_effect=lambda source: json.dumps(observed)) as run:
+            preview = self.manager.terminal_script_policy({})
+            self.assertTrue(preview["changePolicy"])
+            self.assertEqual(preview["unblock"], ["use-proxy-new.ps1"])
+            self.assertEqual(run.call_count, 1)
+            self.assertNotIn("Set-ExecutionPolicy", run.call_args.args[0])
+            self.assertNotIn("Unblock-File", run.call_args.args[0])
+            observed["scopes"]["MachinePolicy"] = "Restricted"
+            with self.assertRaisesRegex(pm.ManagerError, "terminal_policy_changed"):
+                self.manager.terminal_script_policy({"confirm": preview["confirmation"]})
+            self.assertEqual(run.call_count, 2)
+            self.assertIsNone(self.manager.terminal_script_policy({})["confirmation"])
+            observed["scopes"]["MachinePolicy"] = "Undefined"
+            self.assertTrue(self.manager.terminal_script_policy({"confirm": preview["confirmation"]})["repaired"])
+            self.assertIn("Set-ExecutionPolicy -Scope CurrentUser -ExecutionPolicy RemoteSigned", run.call_args.args[0])
+            self.assertIn("Unblock-File -LiteralPath", run.call_args.args[0])
+            self.assertNotIn("other.ps1", run.call_args.args[0])
+
+    def test_null_browser_keeps_original_associations_and_checks_both_when_restoring(self):
+        browser = null_browser.NullBrowser(self.root / "null browser")
+        original = {
+            "http": {"id": "BrowserOne.URL", "name": "Browser One"},
+            "https": {"id": "BrowserTwo.URL", "name": "Browser Two"},
+        }
+        selected = {"id": null_browser.PROG_ID, "name": null_browser.APP_NAME}
+        associations = copy.deepcopy(original)
+        with (patch.object(null_browser, "current_associations", side_effect=lambda: copy.deepcopy(associations)),
+              patch.object(null_browser, "write_registration") as register,
+              patch.object(null_browser, "open_default_settings") as settings,
+              patch.object(null_browser, "registered_app", side_effect=lambda key, _: ("registeredAppMachine", key))):
+            prepared = browser.prepare_enable()
+            self.assertEqual(prepared["saved"], original)
+            self.assertEqual(prepared["active"], [])
+            self.assertTrue(prepared["logging"])
+            register.assert_called_once()
+            settings.assert_called_with(("registeredAppUser", null_browser.APP_NAME))
+            self.assertTrue((browser.directory / "handler.pyw").is_file())
+            associations["http"] = selected
+            handler = browser.directory / "handler.pyw"
+            handler.write_text("# Prior installed handler", "utf-8")
+            self.assertTrue(browser.status()["logging"])
+            self.assertEqual(handler.read_bytes(), (pm.ROOT / "null-browser-handler.pyw").read_bytes())
+            self.assertEqual(browser.prepare_enable()["saved"], original)
+            associations["https"] = selected
+            self.assertEqual(browser.status()["active"], ["http", "https"])
+            self.assertFalse(browser.guide_restore()["restored"])
+            settings.assert_called_with(("registeredAppMachine", "BrowserOne.URL"))
+            associations["http"] = original["http"]
+            self.assertFalse(browser.guide_restore()["restored"])
+            settings.assert_called_with(("registeredAppMachine", "BrowserTwo.URL"))
+            associations["https"] = original["https"]
+            count = settings.call_count
+            self.assertTrue(browser.guide_restore()["restored"])
+            self.assertEqual(settings.call_count, count)
+
+    def test_null_browser_handler_logs_complete_urls_with_an_old_disable_marker(self):
+        browser = null_browser.NullBrowser(self.root / "null browser")
+        browser.directory.mkdir()
+        handler = browser.directory / "handler.pyw"
+        shutil.copyfile(pm.ROOT / "null-browser-handler.pyw", handler)
+        url = "https://example.test/path?one=a%20b&two=2#end"
+        for target in (url, "file:///C:/example", "https://example.test/\ninvalid"):
+            subprocess.run([sys.executable, "-I", str(handler), target], check=True, timeout=10)
+        before = browser.log.read_text("utf-8").splitlines()
+        self.assertEqual(len(before), 1)
+        self.assertEqual(before[0].split("\t", 1)[1], url)
+        (browser.directory / "logging.disabled").touch()
+        second = "https://example.test/second?one=2#end"
+        subprocess.run([sys.executable, "-I", str(handler), second], check=True, timeout=10)
+        after = browser.log.read_text("utf-8").splitlines()
+        self.assertEqual(after[:-1], before)
+        self.assertEqual(after[-1].split("\t", 1)[1], second)
+        with patch.object(null_browser.os, "startfile") as open_file:
+            browser.open_log()
+            open_file.assert_called_once_with(str(browser.log))
+
+    def generate(self, entry, agent='codex', base_dir=''):
+        parent = Path(base_dir) if base_dir else self.manager.profile_base
+        home = str(parent / (agent if isinstance(agent, str) else 'unknown') / uuid.uuid4().hex)
+        return self.manager.generate_agent_script({'id': entry['id'], 'agent': agent, 'home': home, 'revision': self.manager.revision()})
+
+    def test_each_generation_creates_one_independent_new_script(self):
+        entry = next(e for e in self.manager.model()['entries'] if e['kind'] == 'terminal')
+        before = (self.root / pm.CONFIG).read_bytes()
+        mtime = (self.root / pm.CONFIG).stat().st_mtime_ns
+        base_dir = str(self.root / "profiles &!%literal%$`'\u914d\u7f6e")
+        first = self.generate(entry, base_dir=base_dir)
+        first_bytes = Path(first['path']).read_bytes()
+        second = self.generate(entry)
+        third = self.generate(entry, 'claude')
+        self.assertEqual(first['filename'], 'startWtByProxy-198.51.100.32-Codex-' + Path(first['home']).name + '.bat')
+        self.assertNotEqual(first['filename'], second['filename'])
+        self.assertEqual(Path(first['path']).read_bytes(), first_bytes)
+        for result, agent in ((first, 'codex'), (second, 'codex'), (third, 'claude')):
+            content = Path(result['path']).read_text('ascii')
+            self.assertEqual(content.count('-AgentName'), 1)
+            self.assertIn('-AgentName ' + agent, content)
+        encoded = re.search(r'-AgentHomeBase64 (\S+)', first_bytes.decode('ascii'))[1]
+        self.assertEqual(base64.b64decode(encoded).decode('utf-8'), first['home'])
+        self.assertTrue(Path(first['home']).is_dir())
+        self.assertTrue(Path(first['home']).is_relative_to(Path(base_dir)))
+        self.assertNotEqual(first['home'], second['home'])
+        self.assertEqual((self.root / pm.CONFIG).read_bytes(), before)
+        self.assertEqual((self.root / pm.CONFIG).stat().st_mtime_ns, mtime)
+        self.assertFalse((self.root / pm.AGENT_CONFIG).exists())
+
+    def test_generation_prepares_fresh_login_configs_before_running_bat(self):
+        entry = next(e for e in self.manager.model()['entries'] if e['kind'] == 'terminal')
+        for agent in ("claude", "codex", "gemini"):
+            generated = self.generate(entry, agent)
+            profile = Path(generated['home'])
+            self.assertFalse((profile / 'workspace').exists())
+            self.assertFalse((profile / 'agent-profile.json').exists())
+            content = Path(generated['path']).read_text('ascii')
+            self.assertIn('powershell -NoProfile -NoExit', content)
+            self.assertIn('-IsolateAgentLogin', content)
+            self.assertEqual(Path(generated['path']).parent, self.root / 'startWtByProxyBat')
+            self.assertIn('%~dp0..\\use-proxy-new.ps1', content)
+            model_entry = next(e for e in self.manager.model()['entries'] if e['id'] == entry['id'])
+            self.assertIn(str(Path('startWtByProxyBat') / generated['filename']), model_entry['agentScripts'])
+            if agent == 'claude':
+                self.assertIn('set "BROWSER=%~dp0..\\no-browser.exe"', content)
+                self.assertNotIn('set "NO_BROWSER=', content)
+            elif agent == 'gemini':
+                self.assertIn('set "BROWSER=www-browser"', content)
+                self.assertIn('set "NO_BROWSER=true"', content)
+            else:
+                self.assertNotIn('set "BROWSER=', content)
+            if agent in ('claude', 'gemini'):
+                self.assertIn('setlocal', content)
+                self.assertIn('wt.exe new-tab --inheritEnvironment -d ', content)
+                self.assertLess(content.index('set "BROWSER='), content.index('wt.exe'))
+            if agent == 'codex':
+                config = tomllib.loads((profile / 'config.toml').read_text('utf-8'))
+                self.assertEqual(config['cli_auth_credentials_store'], 'file')
+                self.assertEqual(config['forced_login_method'], 'chatgpt')
+                self.assertFalse((profile / 'auth.json').exists())
+            elif agent == 'claude':
+                self.assertEqual(json.loads((profile / 'settings.json').read_text('utf-8'))['forceLoginMethod'], 'claudeai')
+                self.assertFalse((profile / '.credentials.json').exists())
+            else:
+                settings = json.loads((profile / '.gemini' / 'settings.json').read_text('utf-8'))
+                self.assertEqual(settings['security']['auth']['enforcedType'], 'oauth-personal')
+                self.assertIn('GEMINI_API_KEY', settings['advanced']['excludedEnvVars'])
+                self.assertTrue((profile / '.env').exists())
+
+    def test_antigravity_launcher_uses_selected_ports_without_creating_a_profile(self):
+        entry = next(item for item in self.manager.model()["entries"] if item["kind"] == "terminal")
+        payload = {"id": entry["id"], "agent": "antigravity", "revision": self.manager.revision()}
+        result = self.manager.generate_agent_script(payload)
+        path = Path(result["path"])
+        content = path.read_bytes()
+        self.assertEqual(path.name, entry["launcherStem"] + "-Antigravity.bat")
+        self.assertIn(f'-SocksPort {entry["socksPort"]} -HttpPort {entry["httpPort"]}'.encode(), content)
+        self.assertIn(b'-AgentName antigravity', content)
+        self.assertNotIn(b'-AgentHomeBase64', content)
+        self.assertNotIn(b'-IsolateAgentLogin', content)
+        self.assertIsNone(result["variable"])
+        self.assertFalse(self.manager.profile_base.exists())
+        self.assertEqual((self.root / pm.CONFIG).read_bytes(), self.initial)
+        model = next(item for item in self.manager.model()["entries"] if item["id"] == entry["id"])
+        self.assertIn(str(path.relative_to(self.root)), model["agentScripts"])
+        with self.assertRaisesRegex(pm.ManagerError, "antigravity_script_exists"):
+            self.manager.generate_agent_script({**payload, "revision": result["revision"]})
+        self.assertEqual(path.read_bytes(), content)
+
+    def test_acp_launchers_bind_distinct_profiles_for_login_and_stdio(self):
+        entry = next(item for item in self.manager.model()["entries"] if item["kind"] == "terminal")
+        outputs = []
+        for suffix in ("A", "B"):
+            profile = self.manager.profile_base / ("agy-" + suffix)
+            output = self.manager.generate_agent_script({
+                "id": entry["id"], "agent": "antigravity-acp", "home": str(profile),
+                "revision": self.manager.revision(),
+            })
+            outputs.append(output)
+            data = profile / antigravity_acp.APP_DATA_DIR
+            self.assertEqual(Path(output["configDir"]), data)
+            self.assertEqual(json.loads((data / "settings.json").read_text("utf-8"))["auth"]["type"],
+                             "oauth-personal")
+            self.assertFalse((data / antigravity_acp.TOKEN_FILE).exists())
+            self.assertTrue(output["filename"].endswith("-Antigravity-ACP-" + suffix + ".bat"))
+            content = Path(output["path"]).read_text("ascii")
+            self.assertIn('-AgentName antigravity-acp', content)
+            self.assertIn('goto acp_stdio', content)
+            self.assertNotIn("-IsolateAgentLogin", content)
+            self.assertEqual(base64.b64decode(output["client"]["args"][-3]).decode(), str(profile))
+            self.assertEqual(output["client"]["args"][-2:], [str(entry["socksPort"]), str(entry["httpPort"])])
+
+        profile = Path(outputs[0]["home"])
+        token = Path(outputs[0]["configDir"]) / antigravity_acp.TOKEN_FILE
+        def run(command, **kwargs):
+            if command[-1] == "--version":
+                return subprocess.CompletedProcess(command, 0, stdout=b"1.5.25")
+            if command[-1] == "--login":
+                token.touch()
+            return subprocess.CompletedProcess(command, 0)
+        with (patch.object(antigravity_acp, "find_agy", return_value=self.root / "agy.exe"),
+              patch.object(antigravity_acp.socket, "create_connection"),
+              patch.object(antigravity_acp.subprocess, "run", side_effect=run) as child,
+              patch.dict(os.environ, {"AGY_ADC_AUTH": "true", "GOOGLE_API_KEY": "fixture"})):
+            ports = (entry["socksPort"], entry["httpPort"])
+            antigravity_acp.launch(profile, *ports, login=True)
+            antigravity_acp.launch(profile, *ports)
+            with self.assertRaisesRegex(RuntimeError, "agy-acp-login"):
+                antigravity_acp.launch(Path(outputs[1]["home"]), *ports)
+            calls = [call for call in child.call_args_list if call.args[0][1] == "acp"]
+            self.assertEqual([call.args[0][-1] for call in calls], ["--login", "--stdio"])
+            for call in calls:
+                self.assertEqual(call.args[0][2:6], ["--gemini-dir", str(profile), "--app-data-dir", antigravity_acp.APP_DATA_DIR])
+                self.assertEqual(call.kwargs["env"]["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"], "1")
+                self.assertNotIn("AGY_ADC_AUTH", call.kwargs["env"])
+                self.assertNotIn("GOOGLE_API_KEY", call.kwargs["env"])
+                self.assertNotIn("stdout", call.kwargs)
+
+    def test_default_suggestions_use_the_portable_profile_base(self):
+        manager = pm.Manager(self.root)
+        with patch.object(manager, 'runtime', return_value={}):
+            state = manager.state()
+        self.assertEqual(state['profileBase'], str(pm.DEFAULT_PROFILE_BASE))
+        entry = next(e for e in state['entries'] if e['kind'] == 'terminal')
+        for agent in pm.PROFILE_PREFIXES:
+            suggested = entry['suggestedHomes'][agent]
+            self.assertEqual(Path(suggested).parent, pm.DEFAULT_PROFILE_BASE)
+            self.assertTrue(Path(suggested).name.startswith(pm.PROFILE_PREFIXES[agent] + '-'))
+
+    def test_numbered_suggestions_skip_existing_directories(self):
+        with patch.object(self.manager, 'runtime', return_value={}):
+            state = self.manager.state()
+            entry = next(e for e in state['entries'] if e['kind'] == 'terminal')
+            for agent, prefix in pm.PROFILE_PREFIXES.items():
+                first = Path(entry['suggestedHomes'][agent])
+                self.assertEqual(first, self.manager.profile_base / (prefix + '-1'))
+                first.mkdir(parents=True)
+            next_state = self.manager.state()
+        entry = next(e for e in next_state['entries'] if e['kind'] == 'terminal')
+        for agent, prefix in pm.PROFILE_PREFIXES.items():
+            self.assertEqual(Path(entry['suggestedHomes'][agent]), self.manager.profile_base / (prefix + '-2'))
+
+    def test_directory_is_required_used_exactly_and_existing_login_is_preserved(self):
+        entry = next(e for e in self.manager.model()['entries'] if e['kind'] == 'terminal')
+        for value in ('', None):
+            with self.assertRaisesRegex(pm.ManagerError, 'invalid_agent_home'):
+                self.manager.generate_agent_script({'id': entry['id'], 'agent': 'codex', 'home': value, 'revision': self.manager.revision()})
+        home = self.root / 'chosen-exactly'
+        payload = {'id': entry['id'], 'agent': 'codex', 'home': str(home), 'revision': self.manager.revision()}
+        result = self.manager.generate_agent_script(payload)
+        self.assertEqual(result['home'], str(home))
+        self.assertTrue((home / 'config.toml').is_file())
+        auth = home / 'auth.json'
+        auth.write_bytes(b'{"fixture":"existing-login"}')
+        payload['revision'] = self.manager.revision()
+        with self.assertRaisesRegex(pm.ManagerError, 'profile_exists'):
+            self.manager.generate_agent_script(payload)
+        self.assertEqual(auth.read_bytes(), b'{"fixture":"existing-login"}')
+
+    def test_isolated_agent_commands_clear_inherited_auth_and_keep_system_home(self):
+        entry = next(e for e in self.manager.model()['entries'] if e['kind'] == 'terminal')
+        fake_bin = self.root / 'fake-bin'
+        fake_bin.mkdir()
+        for agent, variable in [('claude', 'CLAUDE_CONFIG_DIR'), ('codex', 'CODEX_HOME'), ('gemini', 'GEMINI_CLI_HOME')]:
+            generated = self.generate(entry, agent)
+            profile = generated['home']
+            fake = fake_bin / (agent + '.ps1')
+            foreign_name = {'claude': 'ANTHROPIC_API_KEY', 'codex': 'CODEX_ACCESS_TOKEN', 'gemini': 'GEMINI_API_KEY'}[agent]
+            fake.write_text("[pscustomobject]@{arguments=@($args);profile=$env:" + variable + ";cwd=(Get-Location).Path;" +
+                "foreign=@($env:" + foreign_name + ");" +
+                "encrypted=$env:GEMINI_FORCE_ENCRYPTED_FILE_STORAGE} | ConvertTo-Json -Depth 4 -Compress", encoding='utf-8-sig')
+            encoded = base64.b64encode(profile.encode('utf-8')).decode('ascii')
+            helper = str(self.root / 'agent-login-isolation.ps1').replace("'", "''")
+            source = (f". '{helper}';"
+                f"$profilePath=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{encoded}'));"
+                f"$env:PATH='{fake_bin};'+$env:PATH;"
+                + f"Set-Location -LiteralPath '{profile if agent == 'gemini' else self.root}';"
+                "$originalHome=$env:HOME;$originalProfile=$env:USERPROFILE;"
+                f"Initialize-AgentLoginIsolation -Name {agent} -ProfilePath $profilePath;"
+                "$foreignVar=switch('" + agent + "'){'claude'{'ANTHROPIC_API_KEY'}'codex'{'CODEX_ACCESS_TOKEN'}'gemini'{'GEMINI_API_KEY'}};"
+                "[Environment]::SetEnvironmentVariable($foreignVar,'foreign-account-token','Process');"
+                f"{agent} --version;"
+                "if($env:HOME -ne $originalHome -or $env:USERPROFILE -ne $originalProfile){throw 'System HOME changed'}")
+            output = pm.powershell(source)
+            self.assertEqual(len(output.splitlines()), 1, 'Isolation setup should not print extra status lines')
+            result = json.loads(output.splitlines()[-1])
+            self.assertEqual(result['profile'], profile)
+            self.assertEqual(result['cwd'], str(Path(profile) if agent == 'gemini' else self.root))
+            self.assertNotIn('foreign-account-token', result['foreign'])
+            if agent == 'codex':
+                self.assertIn('cli_auth_credentials_store="file"', result['arguments'])
+                self.assertIn('forced_login_method="chatgpt"', result['arguments'])
+            elif agent == 'claude':
+                self.assertIn('--setting-sources', result['arguments'])
+                self.assertIn('user', result['arguments'])
+            else:
+                self.assertEqual(result['encrypted'], 'false')
+
+    def test_gemini_project_auth_override_is_refused_without_editing_project(self):
+        entry = next(e for e in self.manager.model()['entries'] if e['kind'] == 'terminal')
+        generated = self.generate(entry, 'gemini')
+        project = self.root / 'foreign-project'
+        project.mkdir()
+        env_file = project / '.env'
+        env_file.write_text('GEMINI_API_KEY=foreign-project-token\n', encoding='utf-8')
+        encoded = base64.b64encode(generated['home'].encode('utf-8')).decode('ascii')
+        helper = str(self.root / 'agent-login-isolation.ps1').replace("'", "''")
+        source = (f". '{helper}';"
+            f"$p=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{encoded}'));"
+            "Initialize-AgentLoginIsolation -Name gemini -ProfilePath $p;"
+            f"Set-Location -LiteralPath '{project}';gemini;"
+            "if($global:LASTEXITCODE -ne 1){throw 'Project credential override not blocked'}")
+        output = pm.powershell(source)
+        self.assertIn('Project environment can override isolated login', output)
+        self.assertEqual(env_file.read_text('utf-8'), 'GEMINI_API_KEY=foreign-project-token\n')
+
+    def test_windows_antigravity_environment_displays_and_opens_the_cli_directory(self):
+        windows_home = self.root / "sample-windows-user"
+        directory = windows_home / ".gemini" / "antigravity-cli"
+        directory.mkdir(parents=True)
+        with (patch.object(Path, "home", return_value=windows_home),
+              patch.object(pm.os, "startfile") as open_folder):
+            environment = next(row for row in self.manager.agent_environments_view(self.manager.model())
+                               if row["agent"] == "antigravity")
+            self.assertEqual(Path(environment["directory"]), directory)
+            self.assertTrue(environment["directoryExists"])
+            self.assertEqual(environment["home"], "")
+            self.manager.manage_agent_environment({"operation": "open", "id": environment["id"],
+                                                   "revision": self.manager.revision()})
+            open_folder.assert_called_once_with(str(directory))
+            self.manager.manage_agent_environment({"operation": "rename", "id": environment["id"], "name": "Team agy",
+                                                   "revision": self.manager.revision()})
+            renamed = next(row for row in self.manager.agent_environments_view(self.manager.model())
+                           if row["id"] == environment["id"])
+            self.assertEqual(renamed["name"], "Team agy")
+            self.assertEqual(Path(renamed["directory"]), directory)
+
+    def test_agent_environment_generates_for_multiple_entries_with_one_home(self):
+        def operation(action, **payload):
+            return self.manager.manage_agent_environment({"revision": self.manager.revision(),
+                                                          "operation": action, **payload})
+
+        parent = self.root / "chosen-parent"
+        parent.mkdir()
+        choice = operation("preview-create", agent="codex", parent=str(parent))
+        profile = parent / ".codex-1"
+        self.assertEqual(Path(choice["home"]), profile)
+        environment = operation("create", agent="codex", parent=str(parent), expectedHome=choice["home"])["id"]
+        operation("rename", id=environment, name="Team")
+        credentials = profile / "auth.json"
+        credentials.write_text('{"fixture": true}', encoding="utf-8")
+        ids = ["in-term-2-socks", "in-term-3-socks"]
+        preview = operation("preview", id=environment, entryIds=ids)["files"]
+        self.assertEqual(len(preview), 2)
+        self.assertFalse(self.manager.agent_script_dir.exists())
+        generated = operation("generate", id=environment, entryIds=ids)["files"]
+        self.assertEqual([file["filename"] for file in generated], [file["filename"] for file in preview])
+        for item in generated:
+            script = (self.root / item["file"]).read_text("ascii")
+            encoded = re.search(r"-AgentHomeBase64 (\S+)", script)[1]
+            self.assertEqual(base64.b64decode(encoded).decode("utf-8"), str(profile))
+        second = operation("generate", id=environment, entryIds=ids[:1])["files"][0]
+        self.assertTrue(second["filename"].endswith("-Codex-1-2.bat"))
+        self.assertEqual(credentials.read_text("utf-8"), '{"fixture": true}')
+        self.assertEqual((self.root / pm.CONFIG).read_bytes(), self.initial)
+        with patch.object(pm, "atomic_write", side_effect=OSError("fixture write error")):
+            with self.assertRaises(OSError):
+                operation("generate", id=environment, entryIds=ids)
+        self.assertEqual(len(list(self.manager.agent_script_dir.glob("*.bat"))), 3)
+
+        self.mutate("save-entry", id=ids[0], nodeId="out-2", socksPort=20011, httpPort=20010)
+        catalog = self.manager.agent_environments_view(self.manager.model())
+        item = next(row for row in catalog if row["id"] == environment)
+        self.assertEqual(sorted(script["status"] for script in item["scripts"]), ["changed", "changed", "ready"])
+        operation("remove", id=environment)
+        catalog = self.manager.agent_environments_view(self.manager.model())
+        self.assertFalse(any(row["id"] == environment for row in catalog))
+        self.assertTrue(credentials.is_file())
+        self.assertTrue(all((self.root / item["file"]).is_file() for item in generated))
+        found = operation("inspect", source="directory", path=str(profile))
+        operation("register", source="directory", path=str(profile),
+                  expectedAgent=found["agent"], expectedHome=found["home"])
+        catalog = self.manager.agent_environments_view(self.manager.model())
+        item = next(row for row in catalog if row["id"] == environment)
+        self.assertEqual(item["name"], profile.name)
+        self.assertEqual(len(item["scripts"]), 3)
+
+    def test_environment_notes_persist_for_discovered_and_registered_environments(self):
+        def operation(action, **payload):
+            return self.manager.manage_agent_environment({"revision": self.manager.revision(),
+                                                          "operation": action, **payload})
+
+        system = self.manager.agent_environment("antigravity", "", "")
+        result = operation("save-note", id=system["id"], note="  Shared Windows account  ")
+        self.assertEqual(result["note"], "Shared Windows account")
+        self.assertTrue(result["changed"])
+        catalog = self.root / pm.AGENT_ENVIRONMENTS
+        mtime = catalog.stat().st_mtime_ns
+        self.assertFalse(operation("save-note", id=system["id"], note=result["note"])["changed"])
+        self.assertEqual(catalog.stat().st_mtime_ns, mtime)
+        with self.assertRaisesRegex(pm.ManagerError, "invalid_note"):
+            operation("save-note", id=system["id"], note="x" * 501)
+        with self.assertRaisesRegex(pm.ManagerError, "not_found"):
+            operation("save-note", id="missing", note="Fixture note")
+        home = operation("preview-create", agent="codex", parent=str(self.manager.profile_base))["home"]
+        identifier = operation("create", agent="codex", parent=str(self.manager.profile_base), expectedHome=home)["id"]
+        config = Path(home) / "config.toml"
+        original = config.read_bytes()
+        operation("save-note", id=identifier, note="QA\nTeam")
+        operation("rename", id=identifier, name="Codex Team")
+        expected = {system["id"]: "Shared Windows account", identifier: "QA\nTeam"}
+        rows = self.manager.agent_environments_view(self.manager.model())
+        self.assertEqual({row["id"]: row["note"] for row in rows}, expected)
+        self.assertTrue(operation("save-note", id=identifier, note="   ")["changed"])
+        self.assertNotIn("note", self.manager.read_agent_catalog()["environments"][identifier])
+        self.assertEqual(config.read_bytes(), original)
+        self.assertEqual((self.root / pm.CONFIG).read_bytes(), self.initial)
+
+    def test_environment_registration_validates_vendor_and_imports_only_home_from_bat(self):
+        def operation(action, **payload):
+            return self.manager.manage_agent_environment({"revision": self.manager.revision(),
+                                                          "operation": action, **payload})
+
+        arbitrary = self.root / "unrelated"
+        arbitrary.mkdir()
+        (arbitrary / "settings.json").write_text('{"color": "blue"}', encoding="utf-8")
+        with self.assertRaisesRegex(pm.ManagerError, "unknown_environment_directory"):
+            operation("inspect", source="directory", path=str(arbitrary), agent="claude")
+        with self.assertRaisesRegex(pm.ManagerError, "unknown_environment_directory"):
+            operation("register", source="directory", path=str(arbitrary),
+                      expectedAgent="claude", expectedHome=str(arbitrary))
+
+        fixtures = self.root / "registration-fixtures"
+        for agent, child in [("claude", ""), ("gemini", ".gemini"), ("antigravity-acp", pm.ACP_DATA_DIR)]:
+            profile = fixtures / agent
+            self.manager.prepare_agent_profile(agent, profile)
+            found = operation("inspect", source="directory", path=str(profile / child))
+            self.assertEqual((found["agent"], Path(found["home"])), (agent, profile))
+        with self.assertRaisesRegex(pm.ManagerError, "environment_directory_changed"):
+            operation("register", source="directory", path=str(fixtures / "gemini"),
+                      expectedAgent="codex", expectedHome=str(fixtures / "gemini"))
+
+        profile = fixtures / "custom-codex"
+        self.manager.prepare_agent_profile("codex", profile)
+        encoded = base64.b64encode(str(profile).encode("utf-8")).decode("ascii")
+        bat = fixtures / "import-example.bat"
+        bat.write_text(f'powershell -File "use-proxy-new.ps1" -AgentName codex -AgentHomeBase64 {encoded} -ExpectedExitIp invalid -SocksPort invalid',
+                       encoding="ascii")
+        found = operation("inspect", source="bat", path=str(bat))
+        self.assertEqual(found["agent"], "codex")
+        result = operation("register", source="bat", path=str(bat),
+                           expectedAgent=found["agent"], expectedHome=found["home"])
+        stored = self.manager.read_agent_catalog()
+        self.assertEqual(stored["environments"][result["id"]]["home"], str(profile))
+        self.assertEqual(stored["scripts"], {})
+        self.assertTrue(bat.exists())
+        self.assertEqual((self.root / pm.CONFIG).read_bytes(), self.initial)
+
+    def test_detects_legacy_agent_launchers_without_reading_credentials(self):
+        profile = self.root / pm.PROFILE_DIRECTORY / "gemini-before"
+        result = self.manager.generate_agent_script({"revision": self.manager.revision(),
+            "id": "in-term-2-socks", "agent": "gemini", "home": str(profile)})
+        (self.root / pm.AGENT_ENVIRONMENTS).unlink()
+        catalog = self.manager.agent_environments_view(self.manager.model())
+        legacy = next(row for row in catalog if row["agent"] == "gemini")
+        self.assertEqual(legacy["home"], str(profile))
+        self.assertEqual(legacy["scripts"][0]["entryId"], "in-term-2-socks")
+        self.assertEqual(legacy["scripts"][0]["status"], "ready")
+        self.manager.manage_agent_environment({"revision": self.manager.revision(), "operation": "scan"})
+        self.assertIn(result["filename"], (self.root / pm.AGENT_ENVIRONMENTS).read_text("utf-8"))
+
+    def test_generated_scripts_survive_node_changes_deletion_and_restore(self):
+        entry = next(e for e in self.manager.model()['entries'] if e['kind'] == 'terminal')
+        first = self.generate(entry)
+        original = Path(first['path']).read_bytes()
+        node = self.manager.choose(self.manager.model()['nodes'], entry['nodeId'])
+        saved = self.mutate('save-node', **{**node, 'host': '192.0.2.88'})
+        self.assertEqual(Path(first['path']).read_bytes(), original)
+        newer = self.generate(entry)
+        newer_bytes = Path(newer['path']).read_bytes()
+        self.manager.restore({'revision': self.manager.revision(), 'backup': saved['backup']})
+        self.assertEqual(Path(newer['path']).read_bytes(), newer_bytes)
+        self.mutate('delete-entry', id=entry['id'])
+        self.assertEqual(Path(first['path']).read_bytes(), original)
+        self.assertEqual(Path(newer['path']).read_bytes(), newer_bytes)
+
+    def test_agent_names_match_directories_and_collision_creates_nothing(self):
+        entry = next(e for e in self.manager.model()['entries'] if e['kind'] == 'terminal')
+        for agent, directory, label in (
+                ('claude', '.claude-work', 'Claude-work'),
+                ('codex', '.codex-1', 'Codex-1'),
+                ('gemini', 'gemini-personal', 'Gemini-personal'),
+                ('claude', 'custom name.v2', 'Claude-custom name.v2')):
+            home = self.manager.profile_base / directory
+            expected = entry['launcherStem'] + '-' + label + '.bat'
+            self.assertEqual(pm.agent_script_name(entry['launcherStem'], agent, str(home)), expected)
+            self.manager.agent_script_dir.mkdir(exist_ok=True)
+            collision = self.manager.agent_script_dir / expected
+            collision.write_bytes(b'original')
+            with self.assertRaisesRegex(pm.ManagerError, 'agent_script_exists'):
+                self.manager.generate_agent_script({'id': entry['id'], 'agent': agent,
+                    'home': str(home), 'revision': self.manager.revision()})
+            self.assertFalse(home.exists())
+            self.assertEqual(collision.read_bytes(), b'original')
+            self.assertTrue(pm.is_agent_export(expected))
+            collision.unlink()
+            generated = self.manager.generate_agent_script({'id': entry['id'], 'agent': agent,
+                'home': str(home), 'revision': self.manager.revision()})
+            self.assertEqual(generated['filename'], expected)
+
+    def test_generation_never_overwrites_existing_or_legacy_scripts(self):
+        entry = next(e for e in self.manager.model()['entries'] if e['kind'] == 'terminal')
+        collision = self.root / (entry['launcherStem'] + '-Codex.bat')
+        collision.write_bytes(b'@echo off\r\necho custom\r\n')
+        legacy = {entry['id']: {'codex': r'D:\old-profile'}}
+        (self.root / pm.AGENT_CONFIG).write_bytes(pm.encode_json(legacy))
+        result = self.generate(entry)
+        self.assertNotEqual(result['filename'], collision.name)
+        self.assertEqual(collision.read_bytes(), b'@echo off\r\necho custom\r\n')
+        self.assertEqual(json.loads((self.root / pm.AGENT_CONFIG).read_text('utf-8')), legacy)
+        self.assertNotIn(collision.name, next(e["agentScripts"] for e in self.manager.model()["entries"]
+                                             if e["id"] == entry["id"]))
+
+    def test_generation_rejects_invalid_paths_agents_and_nonterminal_entries(self):
+        entry = next(e for e in self.manager.model()['entries'] if e['kind'] == 'terminal')
+        for value in ('relative', r'C:relative', r'%USERPROFILE%\profile', 'D:\\bad"path', 'D:\\bad\npath', r'D:\bad*path'):
+            with self.assertRaisesRegex(pm.ManagerError, 'invalid_agent_home'):
+                self.manager.generate_agent_script({'id': entry['id'], 'agent': 'codex', 'home': value, 'revision': self.manager.revision()})
+        for agent in ('unknown', None, []):
+            with self.assertRaisesRegex(pm.ManagerError, 'invalid_agent_home'):
+                self.generate(entry, agent=agent)
+        ordinary = next(e for e in self.manager.model()['entries'] if e['kind'] == 'socks')
+        with self.assertRaisesRegex(pm.ManagerError, 'invalid_agent_home'):
+            self.generate(ordinary)
+        with self.assertRaisesRegex(pm.ManagerError, 'invalid_request'):
+            self.mutate('save-entry', **{**entry, 'agentHomes': {'codex': r'D:\profile'}})
+        self.assertFalse(any(self.manager.agent_script_dir.glob('*-Codex*.bat')))
+
+    def test_new_terminal_can_generate_one_agent_script(self):
+        node = self.manager.model()['nodes'][0]
+        self.mutate('save-entry', nodeId=node['id'], kind='terminal')
+        entry = next(e for e in self.manager.model()['entries'] if e['nodeId'] == node['id'] and e['kind'] == 'terminal')
+        result = self.generate(entry, 'gemini')
+        self.assertEqual(result['filename'], 'startWtByProxy-192.0.2.31-Gemini-' + Path(result['home']).name + '.bat')
+        self.assertFalse(any(self.manager.agent_script_dir.glob('*-Claude*.bat')))
+        self.assertFalse(any(self.manager.agent_script_dir.glob('*-Codex*.bat')))
+
+    def test_failed_generation_removes_only_its_incomplete_file(self):
+        entry = next(e for e in self.manager.model()['entries'] if e['kind'] == 'terminal')
+        original = self.generate(entry)
+        old_bytes = Path(original['path']).read_bytes()
+        with patch.object(pm.os, 'fsync', side_effect=OSError('simulated disk error')):
+            with self.assertRaises(OSError):
+                self.generate(entry)
+        self.assertEqual([p.name for p in self.manager.agent_script_dir.glob('*-Codex*.bat')], [original['filename']])
+        self.assertEqual(Path(original['path']).read_bytes(), old_bytes)
+
+    def test_failed_bat_write_removes_its_new_profile_without_touching_previous_login(self):
+        entry = next(e for e in self.manager.model()['entries'] if e['kind'] == 'terminal')
+        original = self.generate(entry)
+        profiles_before = set((self.root / pm.PROFILE_DIRECTORY).rglob('config.toml'))
+        original_prepare = self.manager.prepare_agent_profile
+        original_fsync = pm.os.fsync
+        prepared = False
+
+        def prepare(*args):
+            nonlocal prepared
+            files = original_prepare(*args)
+            prepared = True
+            return files
+
+        def fail_bat_sync(descriptor):
+            if prepared:
+                raise OSError('simulated BAT write error')
+            return original_fsync(descriptor)
+
+        with patch.object(self.manager, 'prepare_agent_profile', side_effect=prepare), patch.object(pm.os, 'fsync', side_effect=fail_bat_sync):
+            with self.assertRaises(OSError):
+                self.generate(entry)
+        self.assertEqual(set((self.root / pm.PROFILE_DIRECTORY).rglob('config.toml')), profiles_before)
+        self.assertEqual([p.name for p in self.manager.agent_script_dir.glob('*-Codex*.bat')], [original['filename']])
+
+    def test_powershell_agent_environment_uses_official_variables(self):
+        helper = str(self.root / "use-proxy-new.ps1").replace("'", "''")
+        for agent in ("claude", "codex", "gemini"):
+            variable = pm.AGENTS[agent][1]
+            profile = str(self.root / (agent + " 配置 空格 &!%literal%$`'"))
+            encoded = base64.b64encode(profile.encode("utf-8")).decode("ascii")
+            source = ("$tokens=$null;$errors=$null;"
+                f"$ast=[System.Management.Automation.Language.Parser]::ParseFile('{helper}',[ref]$tokens,[ref]$errors);"
+                "if($errors.Count){throw 'PowerShell syntax error'};"
+                "$f=$ast.Find({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Set-AgentHomeEnvironment'},$true);"
+                ". ([scriptblock]::Create($f.Extent.Text));"
+                "function Write-Host {param($Object,$ForegroundColor) if($ForegroundColor -ne 'Cyan'){throw 'Agent message is not cyan'}; [Console]::WriteLine($Object)};"
+                "$originalHome=$env:HOME;$originalProfile=$env:USERPROFILE;"
+                f"Set-AgentHomeEnvironment -Name {agent} -EncodedPath {encoded};"
+                "if($env:HOME -ne $originalHome -or $env:USERPROFILE -ne $originalProfile){throw 'System HOME changed'};"
+                f"[Environment]::GetEnvironmentVariable('{variable}','Process')")
+            output = pm.powershell(source)
+            self.assertEqual(output.splitlines()[-1], profile)
+            self.assertIn(variable + "=" + profile, output)
+            self.assertNotIn('Login isolation:', output)
+            self.assertNotIn('Workspace:', output)
+            self.assertIn({"claude": "Claude Code", "codex": "Codex", "gemini": "Gemini CLI"}[agent], output)
+            self.assertTrue(Path(profile).is_dir())
+
+    def test_existing_import_and_preserve_extra_fields(self):
+        model = self.manager.model()
+        self.assertEqual(len(model["nodes"]), 3)
+        self.assertEqual(len(model["entries"]), 5)
+        config = self.manager.load()
+        config["custom-key"] = {"preserved": True}
+        config["outbounds"][0]["settings"]["servers"][0]["custom"] = "kept"
+        (self.root / pm.CONFIG).write_bytes(pm.encode_json(config))
+        node = self.manager.model()["nodes"][0]
+        self.mutate("save-node", **{**node, "port": 1082})
+        result = self.manager.load()
+        self.assertTrue(result["custom-key"]["preserved"])
+        self.assertEqual(result["outbounds"][0]["settings"]["servers"][0]["custom"], "kept")
+
+    def test_only_explicit_agent_generation_writes_a_launcher(self):
+        before = self.manager.revision()
+        created = self.new_node()
+        self.assertNotEqual(before, self.manager.revision())
+        model = self.manager.model()
+        node = next(n for n in model["nodes"] if n["host"] == "192.0.2.77")
+        entries = [e for e in model["entries"] if e["nodeId"] == node["id"]]
+        self.assertEqual(len(entries), 2)
+        terminal = next(e for e in entries if e["kind"] == "terminal")
+        self.assertEqual(list(self.root.glob("startWtByProxy-*.bat")), [])
+        self.mutate("save-node", **{**node, "host": "192.0.2.88"})
+        config = self.manager.load()
+        first_port = self.manager.allocate_port(config, 24000)
+        # Reserve first port in our model to allocate a distinct second port.
+        config["inbounds"].append({"port": first_port})
+        second_port = self.manager.allocate_port(config, 24000)
+        self.mutate("save-entry", id=terminal["id"], nodeId=node["id"], socksPort=first_port, httpPort=second_port)
+        self.assertEqual(list(self.root.glob("startWtByProxy-*.bat")), [])
+        script = Path(self.generate(terminal)["path"])
+        self.assertIn(b'-ExpectedExitIp 192.0.2.88', script.read_bytes())
+        self.assertNotIn(b"test:password", script.read_bytes())
+        self.assertIn(f"-SocksPort {first_port}".encode(), script.read_bytes())
+        self.assertIn(f"-HttpPort {second_port}".encode(), script.read_bytes())
+        self.mutate("delete-entry", id=terminal["id"])
+        self.assertTrue(script.is_file())
+        self.assertTrue(any(n["id"] == node["id"] for n in self.manager.model()["nodes"]))
+        self.mutate("delete-node", id=node["id"])
+        self.assertFalse(any(n["id"] == node["id"] for n in self.manager.model()["nodes"]))
+        self.manager.restore({"revision": self.manager.revision(), "backup": created["backup"]})
+        self.assertEqual((self.root / pm.CONFIG).read_bytes(), self.initial)
+        self.assertTrue(script.is_file())
+        self.assertEqual(list(self.root.glob("startWtByProxy-*.bat")), [])
+
+    def test_shared_socks_node_and_note_only_update(self):
+        created = self.new_node(shareSocks=True, note="Profile A\nUsed for testing")
+        model = self.manager.model()
+        node = next(n for n in model["nodes"] if n["host"] == "192.0.2.77")
+        entries = [e for e in model["entries"] if e["nodeId"] == node["id"]]
+        self.assertEqual(len(entries), 1)
+        entry = entries[0]
+        self.assertEqual(entry["kind"], "terminal")
+        self.assertEqual(entry["localEndpoints"]["socks"], f'127.0.0.1:{entry["socksPort"]}::')
+        self.assertEqual(list(self.root.glob("startWtByProxy-*.bat")), [])
+        self.assertEqual(node["note"], "Profile A\nUsed for testing")
+        with self.assertRaisesRegex(pm.ManagerError, "duplicate_node"):
+            self.new_node(port=9080)
+
+        config_bytes = (self.root / pm.CONFIG).read_bytes()
+        with patch.object(self.manager, "validate") as validate:
+            changed = self.mutate("save-note", id=node["id"], note="Renamed profile")
+            unchanged = self.mutate("save-note", id=node["id"], note="Renamed profile")
+            validate.assert_not_called()
+        self.assertEqual(unchanged, {"backup": None, "revision": changed["revision"], "noteOnly": True,
+                                     "note": {"id": node["id"], "text": "Renamed profile"}, "backupRecord": None})
+        self.assertTrue(changed["noteOnly"])
+        self.assertEqual(changed["backupRecord"], self.manager.backup_list()[0])
+        self.assertEqual((self.root / pm.CONFIG).read_bytes(), config_bytes)
+        self.manager.restore({"revision": self.manager.revision(), "backup": changed["backup"]})
+        self.assertEqual(self.manager.node_notes()[node["id"]], node["note"])
+        self.manager.restore({"revision": self.manager.revision(), "backup": created["backup"]})
+        self.assertFalse((self.root / pm.NODE_NOTES).exists())
+
+    def test_terminal_reuses_existing_socks_without_reassigning_old_port(self):
+        with self.assertRaisesRegex(pm.ManagerError, "invalid_socks_reuse"):
+            self.mutate("save-entry", nodeId="out-2", kind="terminal", reuseSocksId="in-1")
+        self.mutate("save-entry", id="in-term-2-socks", nodeId="out-2",
+                    httpPort=20011, reuseSocksId="in-2")
+        entries = {entry["id"]: entry for entry in self.manager.model()["entries"]}
+        self.assertEqual((entries["in-2"]["kind"], entries["in-2"]["socksPort"], entries["in-2"]["httpPort"]),
+                         ("terminal", 20002, 20011))
+        self.assertEqual((entries["in-term-2-socks"]["kind"], entries["in-term-2-socks"]["socksPort"]),
+                         ("socks", 20010))
+        script = Path(self.generate(entries["in-2"])["path"])
+        self.assertIn(b"-SocksPort 20002 -HttpPort 20011", script.read_bytes())
+
+        self.mutate("save-entry", nodeId="out-1", kind="terminal", reuseSocksId="in-1")
+        promoted = next(entry for entry in self.manager.model()["entries"] if entry["id"] == "in-1")
+        self.assertEqual((promoted["kind"], promoted["socksPort"]), ("terminal", 20001))
+        self.assertIn("-SocksPort 20001", Path(self.generate(promoted)["path"]).read_text("ascii"))
+        self.assertEqual(list(self.root.glob("startWtByProxy-*.bat")), [])
+
+    def test_two_terminal_entries_on_same_ip_have_unique_scripts(self):
+        node = self.manager.model()["nodes"][1]
+        self.mutate("save-entry", nodeId=node["id"], kind="terminal")
+        entries = [e for e in self.manager.model()["entries"] if e["nodeId"] == node["id"] and e["kind"] == "terminal"]
+        self.assertEqual(len(entries), 2)
+        self.assertEqual(len({e["launcherStem"] for e in entries}), 2)
+        self.assertEqual(list(self.root.glob("startWtByProxy-*.bat")), [])
+
+    def test_stale_revision_duplicate_busy_port_and_existing_legacy_bat(self):
+        original = self.manager.revision()
+        with self.assertRaisesRegex(pm.ManagerError, "stale_config"):
+            self.manager.mutate("save-node", {"revision": "stale"})
+        with self.assertRaisesRegex(pm.ManagerError, "duplicate_port"):
+            self.new_node(socksPort=20001)
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            with self.assertRaisesRegex(pm.ManagerError, "port_busy"):
+                self.new_node(socksPort=listener.getsockname()[1])
+        self.assertEqual(original, self.manager.revision())
+        conflict = self.root / "startWtByProxy-192.0.2.77.bat"
+        conflict.write_bytes(b"@echo off\r\necho custom\r\n")
+        saved = self.new_node()
+        self.assertEqual(conflict.read_bytes(), b"@echo off\r\necho custom\r\n")
+        self.manager.restore({"revision": self.manager.revision(), "backup": saved["backup"]})
+        self.assertEqual((self.root / pm.CONFIG).read_bytes(), self.initial)
+        self.assertEqual(conflict.read_bytes(), b"@echo off\r\necho custom\r\n")
+
+    def test_configuration_restore_ignores_legacy_launchers_in_old_snapshots(self):
+        name = "startWtByProxy-192.0.2.77.bat"
+        backup = self.manager.commit({name: b"@echo off\r\n"}, "save-node")
+        directory, manifest = self.manager.backup_manifest(backup)
+        (directory / name).write_bytes((self.root / name).read_bytes())
+        manifest["files"][name] = True
+        (directory / "manifest.json").write_bytes(pm.encode_json(manifest))
+        (self.root / name).unlink()
+        self.manager.restore({"revision": self.manager.revision(), "backup": backup})
+        self.assertFalse((self.root / name).exists())
+
+    def test_validation_failure_does_not_write(self):
+        with patch.object(self.manager, "validate", side_effect=pm.ManagerError("validation_failed")):
+            with self.assertRaises(pm.ManagerError):
+                self.new_node()
+        self.assertEqual((self.root / pm.CONFIG).read_bytes(), self.initial)
+        self.assertFalse(self.manager.backup_list())
+
+    def test_transaction_write_failure_rolls_back_every_file(self):
+        original_write = pm.atomic_write
+        failed = False
+
+        def fail_once(path, data):
+            nonlocal failed
+            if Path(path) == self.root / pm.CONFIG and not failed:
+                failed = True
+                raise OSError("simulated disk error")
+            return original_write(path, data)
+
+        with patch.object(pm, "atomic_write", side_effect=fail_once):
+            with self.assertRaises(OSError):
+                self.new_node()
+        self.assertTrue(failed)
+        self.assertEqual((self.root / pm.CONFIG).read_bytes(), self.initial)
+        self.assertFalse((self.root / "startWtByProxy-192.0.2.77.bat").exists())
+        self.assertFalse((self.root / pm.JOURNAL).exists())
+
+    def test_crash_journal_is_recovered_on_startup(self):
+        backup = self.manager.commit({pm.CONFIG: self.initial}, "save-node")
+        (self.root / pm.CONFIG).write_bytes(b"invalid")
+        (self.root / pm.JOURNAL).write_bytes(pm.encode_json({"backup": backup}))
+        recovered = pm.Manager(self.root)
+        self.assertEqual((self.root / pm.CONFIG).read_bytes(), self.initial)
+        self.assertEqual(len(recovered.model()["nodes"]), 3)
+        self.assertFalse((self.root / pm.JOURNAL).exists())
+
+    def test_upstream_detects_local_socks_listeners_and_uses_the_parent_client(self):
+        snapshot = {
+            "processes": [{"pid": 10}],
+            "programs": [
+                {"ProcessId": pid, "ParentProcessId": parent, "Name": name, "ExecutablePath": name}
+                for pid, parent, name in ((10, 0, "xray.exe"), (11, 12, "xray.exe"), (12, 0, "v2rayN.exe"),
+                                          (13, 14, "verge-mihomo.exe"), (14, 0, "clash-verge.exe"),
+                                          (15, 0, "sing-box.exe"), (16, 0, "unrelated.exe"))
+            ],
+            "listeners": [
+                {"OwningProcess": pid, "LocalAddress": address, "LocalPort": port}
+                for pid, address, port in ((10, "127.0.0.1", 20001), (11, "127.0.0.1", 10808),
+                                            (13, "0.0.0.0", 7897), (15, "::", 9090),
+                                            (15, "::1", 1080), (16, "127.0.0.1", 1070))
+            ],
+        }
+        with (patch.object(self.manager, "network_snapshot", return_value=snapshot),
+              patch.object(self.manager, "accepts_socks5", side_effect=lambda endpoint: endpoint[1] != 9090) as probe,
+              patch.object(pm, "executable_icon", side_effect=lambda path: path)):
+            detected = self.manager.manage_upstream({"operation": "detect"})["candidates"]
+        self.assertEqual(detected, [
+            {"name": "Clash Verge Rev", "host": "127.0.0.1", "port": 7897, "icon": "clash-verge.exe"},
+            {"name": "sing-box", "host": "::1", "port": 1080, "icon": "sing-box.exe"},
+            {"name": "v2rayN", "host": "127.0.0.1", "port": 10808, "icon": "v2rayN.exe"},
+        ])
+        self.assertEqual({call.args[0][1] for call in probe.call_args_list}, {10808, 7897, 9090, 1080})
+
+    def test_upstream_location_ip_and_latency_come_from_the_same_response(self):
+        listener = {"OwningProcess": 1, "LocalAddress": "127.0.0.1", "LocalPort": 10808}
+        with (patch.object(self.manager, "network_snapshot", return_value={"listeners": [listener]}),
+              patch.object(pm, "run_process", return_value="当前 IP：192.0.2.13 来自于：韩国 首尔  kt.com\r\n\n0.123") as curl):
+            result = self.manager.test_upstream("127.0.0.1", 10808)
+        self.assertEqual(result, {"ip": "192.0.2.13", "location": "韩国 首尔  kt.com", "latencyMs": 123})
+        curl.assert_called_once()
+        self.assertEqual(curl.call_args.args[0][-1], "https://myip.ipip.net")
+
+    def test_upstream_opens_the_detected_gui_and_its_folder(self):
+        app = self.root / "v2rayN.exe"
+        core = self.root / "xray.exe"
+        app.touch()
+        core.touch()
+        snapshot = {
+            "listeners": [{"OwningProcess": 12, "LocalAddress": "127.0.0.1", "LocalPort": 10808}],
+            "programs": [
+                {"ProcessId": 12, "ParentProcessId": 13, "Name": core.name, "ExecutablePath": str(core)},
+                {"ProcessId": 13, "ParentProcessId": 0, "Name": app.name, "ExecutablePath": str(app)},
+            ],
+        }
+        with (patch.object(self.manager, "network_snapshot", return_value=snapshot),
+              patch.object(pm.os, "startfile") as open_path):
+            selected = self.manager.runtime()["upstream"]
+            self.assertEqual(selected["applicationPath"], str(app))
+            self.assertTrue(selected["canOpenApp"])
+            for operation in ("open-app", "open-app-folder"):
+                self.manager.manage_upstream({"operation": operation, "applicationPath": str(app)})
+            with self.assertRaisesRegex(pm.ManagerError, "upstream_app_unavailable"):
+                self.manager.manage_upstream({"operation": "open-app", "applicationPath": str(core)})
+            self.assertEqual(open_path.call_count, 2)
+            self.assertEqual(open_path.call_args_list[0].args, (str(app),))
+            self.assertEqual(open_path.call_args_list[0].kwargs, {"cwd": str(app.parent)})
+            open_path.assert_called_with(str(app.parent))
+
+    def test_v2ray_node_probe_keeps_the_normal_routing_result_and_has_its_own_status(self):
+        snapshot = {
+            "listeners": [{"OwningProcess": 12, "LocalAddress": "127.0.0.1", "LocalPort": 10808}],
+            "programs": [{"ProcessId": 12, "ParentProcessId": 13, "Name": "xray.exe"},
+                         {"ProcessId": 13, "ParentProcessId": 0, "Name": "v2rayN.exe"}],
+        }
+        normal = {"ip": "192.0.2.1", "latencyMs": 100}
+        tunneled = {"ip": "192.0.2.2", "latencyMs": 200}
+        revision = self.manager.revision()
+        with (patch.object(self.manager, "network_snapshot", return_value=snapshot),
+              patch.object(self.manager, "probe_socks_exit", side_effect=lambda _: dict(normal)),
+              patch.object(self.manager, "probe_v2ray_node", return_value=tunneled) as node_probe):
+            payload = {"operation": "test", "host": "127.0.0.1", "port": 10808}
+            result = self.manager.manage_upstream(payload)
+            self.assertEqual(result, {**normal, "v2rayNode": tunneled, "app": "v2rayN",
+                                      "host": payload["host"], "port": payload["port"], "at": result["at"]})
+            self.assertGreater(result["at"], 0)
+            node_probe.assert_called_once_with(snapshot, 12, 10808)
+            self.assertEqual(self.manager.test_upstream("127.0.0.1", 10808)["v2rayNode"], tunneled)
+            node_probe.side_effect = pm.ManagerError("v2ray_node_start_failed")
+            failed = self.manager.manage_upstream(payload)
+            self.assertEqual(failed["ip"], normal["ip"])
+            self.assertEqual(failed["v2rayNode"], {"error": {"code": "v2ray_node_start_failed"}})
+        restarted = pm.Manager(self.root, profile_base=self.root / pm.PROFILE_DIRECTORY)
+        with patch.object(restarted, "runtime", return_value={}):
+            self.assertEqual(restarted.state()["upstreamLastTest"], failed)
+        self.assertEqual(restarted.revision(), revision)
+
+    def test_upstream_history_keeps_each_address_and_records_connection_errors(self):
+        with patch.object(self.manager, "test_upstream", return_value={"ip": "192.0.2.20"}):
+            good = self.manager.record_upstream_test("127.0.0.1", 10808)
+        with patch.object(self.manager, "test_upstream", side_effect=pm.ManagerError("upstream_probe_failed")):
+            failed = self.manager.record_upstream_test("::1", 7897)
+        history = self.manager.upstream_test_records()
+        self.assertEqual(history["127.0.0.1:10808"]["record"], good)
+        self.assertEqual(history["[::1]:7897"]["record"], failed)
+        self.assertEqual(failed["error"]["code"], "upstream_probe_failed")
+
+    def test_upstream_and_core_save_is_verified_and_restorable(self):
+        initial = self.manager.load()
+        original_core = self.manager.core
+        alternative = self.root / "independent core" / "xray.exe"
+        alternative.parent.mkdir()
+        alternative.touch()
+        payload = {"operation": "save", "revision": self.manager.revision(), "host": "::1",
+                   "port": 7897, "core": str(alternative)}
+        with patch.object(self.manager, "test_upstream", side_effect=pm.ManagerError("upstream_probe_failed")):
+            with self.assertRaisesRegex(pm.ManagerError, "upstream_probe_failed"):
+                self.manager.manage_upstream(payload)
+        self.assertEqual(self.manager.load(), initial)
+        self.assertFalse((self.root / pm.CORE_PATH_FILE).exists())
+        with (patch.object(self.manager, "test_upstream", return_value={"ip": "192.0.2.20"}) as probe,
+              patch.object(self.manager, "validate") as validate):
+            result = self.manager.manage_upstream(payload)
+            probe.assert_called_once_with("::1", 7897)
+            self.assertEqual(validate.call_args.args[1], alternative)
+        after = self.manager.load()
+        self.assertEqual(self.manager.core, alternative)
+        self.assertEqual(self.manager.upstream_server(after), {"address": "::1", "port": 7897})
+        self.assertEqual(initial["inbounds"], after["inbounds"])
+        self.assertEqual(initial["routing"], after["routing"])
+        self.assertEqual([item for item in initial["outbounds"] if item["tag"] != pm.UPSTREAM_TAG],
+                         [item for item in after["outbounds"] if item["tag"] != pm.UPSTREAM_TAG])
+        self.manager.restore({"revision": result["revision"], "backup": result["backup"]})
+        self.assertEqual(self.manager.load(), initial)
+        self.assertEqual(self.manager.core, original_core)
+
+    def test_apply_uses_only_local_start_stop_and_reports_failure(self):
+        ready = {"running": True, "error": None, "ready": True, "ports": [20001]}
+        with patch.object(self.manager, "runtime", return_value=ready), patch.object(pm, "run_batch", return_value="ready") as run:
+            result = self.manager.apply({"revision": self.manager.revision()})
+            self.assertTrue(result["status"]["ready"])
+            self.assertEqual([call.args[0].name for call in run.call_args_list], ["stop-chain-new.bat", "start-chain-new.bat"])
+            self.assertEqual(run.call_args_list[-1].kwargs["core"], self.manager.core)
+        with patch.object(self.manager, "runtime", return_value=ready), patch.object(pm, "run_batch", side_effect=pm.ManagerError("process_failed", "failed to start")):
+            with self.assertRaisesRegex(pm.ManagerError, "apply_failed"):
+                self.manager.apply({"revision": self.manager.revision()})
+
+    def test_batch_returns_while_background_process_inherits_output(self):
+        helper = self.root / "spawn_background.py"
+        helper.write_text(
+            "import subprocess,sys\n"
+            "p=subprocess.Popen([sys.executable,'-c','import time; time.sleep(3)'],close_fds=False)\n"
+            "print(p.pid,flush=True)\n", encoding="utf-8")
+        batch = self.root / "background-test.bat"
+        batch.write_bytes(f'@echo off\r\n"{sys.executable}" "{helper}"\r\n'.encode("utf-8"))
+        child_pid = None
+        try:
+            # A PIPE implementation blocks on the inherited handle and fails this timeout.
+            child_pid = int(pm.run_batch(batch, timeout=2))
+        finally:
+            if child_pid:
+                os.kill(child_pid, signal.SIGTERM)
+
+    def test_open_folder_only_opens_known_existing_directories(self):
+        self.manager.profile_base.mkdir(parents=True, exist_ok=True)
+        with patch.object(pm.os, 'startfile') as launch:
+            for key, path in (('profiles', self.manager.profile_base), ('workbench', self.root)):
+                self.manager.open_folder({'folder': key})
+                launch.assert_called_with(str(path.resolve()))
+            for value in ('..', 'C:\\Windows', None, []):
+                with self.assertRaises(pm.ManagerError):
+                    self.manager.open_folder({'folder': value})
+            self.assertEqual(launch.call_count, 2)
+            self.manager.profile_base.rmdir()
+            with self.assertRaises(pm.ManagerError) as error:
+                self.manager.open_folder({'folder': 'profiles'})
+            self.assertEqual(error.exception.code, 'folder_missing')
+            self.assertEqual(launch.call_count, 2)
+
+    def test_script_actions_use_selected_apps_and_only_open_managed_bats(self):
+        entry = self.manager.choose(self.manager.model()["entries"], "in-term-2-socks")
+        script = Path(self.generate(entry)["path"])
+        reference = script.relative_to(self.root).as_posix()
+        initial = script.read_bytes()
+        default = self.manager.manage_agent_script({"operation": "apps"})["defaults"]["editor"]
+        self.assertEqual(Path(default).name.lower(), "notepad.exe")
+        with patch.object(pm.subprocess, "Popen") as launch:
+            self.manager.manage_agent_script({"operation": "edit", "file": reference})
+            launch.assert_called_once_with([default, str(script)], cwd=script.parent)
+        tools = self.root / "Custom Apps"
+        tools.mkdir()
+        terminal, editor = (tools / filename for filename in ("wt.exe", "text editor.exe"))
+        terminal.touch()
+        editor.touch()
+        revision = self.manager.revision()
+        saved = self.manager.manage_agent_script({"operation": "save-apps", "terminal": str(terminal), "editor": str(editor)})
+        self.assertEqual(saved["values"], {"terminal": str(terminal), "editor": str(editor)})
+        self.assertEqual(self.manager.revision(), revision)
+        unmanaged = script.with_name("startWtByProxy-unmanaged-Codex.bat")
+        unmanaged.write_text("@echo off", "ascii")
+        with (patch.object(pm.subprocess, "Popen") as launch,
+              patch.object(pm.os, "startfile") as folder,
+              patch.object(self.manager.agent_windows, "launch") as register):
+            self.manager.manage_agent_script({"operation": "run", "file": reference})
+            command = launch.call_args
+            self.assertIn('"%PROXY_DESK_AGENT_SCRIPT%"', command.args[0])
+            environment = command.kwargs["env"]
+            identifier = environment["PROXY_DESK_AGENT_WINDOW"]
+            self.assertEqual(Path(environment["PROXY_DESK_AGENT_SCRIPT"]),
+                             script.with_name(f".proxy-manager-launch-{identifier}.bat"))
+            register.assert_called_once_with(reference, identifier)
+            self.assertEqual(command.kwargs["env"]["PATH"].split(os.pathsep)[0], str(tools))
+            self.manager.manage_agent_script({"operation": "edit", "file": str(script.relative_to(self.root))})
+            launch.assert_called_with([str(editor), str(script)], cwd=script.parent)
+            self.manager.manage_agent_script({"operation": "folder", "file": reference})
+            folder.assert_called_once_with(str(script.parent))
+            for file in (str(script), f"../{reference}", f"startWtByProxyBat/../{script.name}", unmanaged.name,
+                         unmanaged.relative_to(self.root).as_posix(), "start-chain-new.bat", reference + ":hidden"):
+                with self.assertRaises(pm.ManagerError):
+                    self.manager.manage_agent_script({"operation": "run", "file": file})
+            self.assertEqual(launch.call_count, 2)
+        self.assertEqual(script.read_bytes(), initial)
+        with self.assertRaisesRegex(pm.ManagerError, "script_terminal_invalid"):
+            self.manager.manage_agent_script({"operation": "save-apps", "terminal": str(editor), "editor": ""})
+        self.assertEqual(self.manager.agent_script_apps(), saved["values"])
+        with patch.object(pm, "executable_icon", side_effect=lambda path: f"icon:{path}"):
+            restored = self.manager.manage_agent_script({"operation": "save-apps", "field": "editor", "path": default})
+        self.assertEqual(restored["values"], {"terminal": str(terminal), "editor": ""})
+        self.assertEqual(restored["icons"], {"terminal": f"icon:{terminal}", "editor": f"icon:{default}"})
+
+    def test_deleting_launcher_removes_file_and_record_but_preserves_environment(self):
+        entry = self.manager.choose(self.manager.model()["entries"], "in-term-2-socks")
+        first = self.generate(entry)
+        second = self.generate(entry, "claude")
+        script, other = (Path(item["path"]) for item in (first, second))
+        original = script.read_bytes()
+        reference = script.relative_to(self.root).as_posix()
+        catalog = self.manager.read_agent_catalog()
+        identifier = catalog["scripts"][reference]["environmentId"]
+        revision = self.manager.revision()
+        script.write_bytes(original + b"\r\nrem external edit\r\n")
+        with self.assertRaisesRegex(pm.ManagerError, "stale_config"):
+            self.manager.manage_agent_script({"operation": "delete", "file": reference, "revision": revision})
+        self.assertTrue(script.is_file())
+        before = (self.root / pm.CONFIG).read_bytes()
+        result = self.manager.manage_agent_script({"operation": "delete", "file": reference,
+                                                   "revision": self.manager.revision()})
+        self.assertFalse(script.exists())
+        self.assertTrue(other.is_file())
+        self.assertTrue((Path(first["home"]) / "config.toml").is_file())
+        remaining = self.manager.read_agent_catalog()
+        self.assertNotIn(reference, remaining["scripts"])
+        self.assertEqual(remaining["environments"][identifier], catalog["environments"][identifier])
+        self.assertEqual((self.root / pm.CONFIG).read_bytes(), before)
+        self.assertEqual((self.manager.backups / result["backup"] / reference).read_bytes(),
+                         original + b"\r\nrem external edit\r\n")
+
+    def test_last_active_terminal_follows_foreground_across_scripts(self):
+        tracker = self.manager.agent_windows
+        with patch.object(tracker, "desktop") as desktop:
+            desktop.owns.return_value = True
+            desktop.title.return_value = "Same title"
+            for hwnd in (1, 2):
+                key = uuid.uuid4().hex
+                tracker.managed[key] = dict(id=key, file=f"{hwnd}.bat", hwnd=hwnd, started=hwnd)
+            def active(hwnd):
+                desktop.active_window.return_value = hwnd
+                tracker.scan()
+                return [(r["file"], r["foreground"]) for r in tracker.snapshot if r["lastActive"]]
+            self.assertEqual(active(1), [("1.bat", True)])
+            self.assertEqual(active(99), [("1.bat", False)])
+            tracker.remember_foreground(2)
+            tracker.remember_foreground(99)
+            self.assertEqual(active(99), [("2.bat", False)])
+            desktop.owns.side_effect = lambda hwnd, key: hwnd != 2
+            self.assertEqual(active(99), [])
+
+    def test_window_alias_survives_tracker_restart_and_keeps_live_title(self):
+        identifier = uuid.uuid4().hex
+        tracker = self.manager.agent_windows
+        registry = tracker.registry
+        with patch.object(tracker, "desktop") as desktop:
+            desktop.owns.return_value = True
+            desktop.title.return_value = "Original title"
+            tracker.managed[identifier] = {"id": identifier, "file": "fixture.bat", "started": 1, "hwnd": 123}
+            tracker.scan()
+            result = self.manager.manage_agent_script({"operation": "rename-window", "id": identifier, "alias": " Work "})
+            self.assertEqual(result, {"alias": "Work"})
+            reopened = pm.AgentWindows(registry, tracker.write, tracker.tab_titles, desktop=desktop)
+            desktop.title.return_value = "Updated title"
+            reopened.scan()
+            self.assertEqual(reopened.snapshot[0]["alias"], "Work")
+            self.assertEqual(reopened.snapshot[0]["title"], "Updated title")
+            self.manager.manage_agent_script({"operation": "rename-window", "id": identifier, "alias": ""})
+            self.assertEqual(tracker.snapshot[0]["alias"], "")
+            desktop.owns.return_value = False
+            with self.assertRaisesRegex(pm.ManagerError, "agent_window_closed"):
+                self.manager.manage_agent_script({"operation": "rename-window", "id": identifier, "alias": "Closed"})
+
+    def test_focus_agent_window_uses_terminal_when_windows_denies_direct_activation(self):
+        identifier = uuid.uuid4().hex
+        handle = 123
+        tracker = self.manager.agent_windows
+        tracker.managed[identifier] = {"hwnd": handle}
+        with (patch.object(tracker, "desktop") as desktop,
+              patch.object(pm.shutil, "which", return_value=r"C:\Terminal\wt.exe"),
+              patch.object(pm.subprocess, "Popen") as launch):
+            desktop.owns.return_value = True
+            desktop.focus.return_value = False
+            desktop.active_window.side_effect = [None, handle]
+            desktop.owner_executable.return_value = None
+            self.assertEqual(self.manager.manage_agent_script({"operation": "focus-window", "id": identifier}),
+                             {"focused": True})
+            launch.assert_called_once()
+            self.assertEqual(launch.call_args.args[0], [r"C:\Terminal\wt.exe", "--window", pm.window_marker(identifier),
+                                                       "focus-tab", "--target", "0"])
+            desktop.flash_window.assert_not_called()
+            desktop.owns.return_value = False
+            with self.assertRaisesRegex(pm.ManagerError, "agent_window_closed"):
+                self.manager.manage_agent_script({"operation": "focus-window", "id": identifier})
+            launch.assert_called_once()
+
+    def test_launcher_delete_rolls_back_on_catalog_failure_and_accepts_legacy_location(self):
+        entry = self.manager.choose(self.manager.model()["entries"], "in-term-2-socks")
+        script = Path(self.generate(entry)["path"])
+        reference = script.relative_to(self.root).as_posix()
+        catalog = self.manager.read_agent_catalog()
+        original = script.read_bytes()
+        atomic_write = pm.atomic_write
+
+        def reject_catalog(path, data):
+            if path.name == pm.AGENT_ENVIRONMENTS:
+                raise PermissionError("catalog is locked")
+            atomic_write(path, data)
+
+        with patch.object(pm, "atomic_write", side_effect=reject_catalog):
+            with self.assertRaisesRegex(pm.ManagerError, "script_delete_failed"):
+                self.manager.manage_agent_script({"operation": "delete", "file": reference,
+                                                  "revision": self.manager.revision()})
+        self.assertEqual(script.read_bytes(), original)
+        self.assertEqual(self.manager.read_agent_catalog(), catalog)
+        self.assertFalse((self.root / pm.JOURNAL).exists())
+        legacy = script.rename(self.root / script.name)
+        unrelated = script.with_name("startWtByProxy-unrelated-Codex.bat")
+        unrelated.write_bytes(original)
+        with self.assertRaisesRegex(pm.ManagerError, "not_found"):
+            self.manager.manage_agent_script({"operation": "delete", "file": unrelated.relative_to(self.root).as_posix(),
+                                              "revision": self.manager.revision()})
+        self.manager.manage_agent_script({"operation": "delete", "file": legacy.name,
+                                          "revision": self.manager.revision()})
+        self.assertFalse(legacy.exists())
+        self.assertTrue(unrelated.is_file())
+
+    def test_http_api_rejects_cross_origin_missing_token_and_file_reads(self):
+        server = pm.LocalServer(("127.0.0.1", 0), pm.Handler)
+        server.manager, server.token = self.manager, "test-token"
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        base = f"http://127.0.0.1:{server.server_port}"
+        try:
+            with opener.open(base + "/api/health") as response:
+                self.assertEqual(json.load(response)["app"], "socks2vless-manager")
+            for headers in ({"Content-Type": "application/json"},
+                            {"Content-Type": "application/json", "X-Manager-Token": "test-token", "Origin": "https://example.com"}):
+                req = urllib.request.Request(base + "/api/parse", data=b"{}", headers=headers)
+                with self.assertRaises(urllib.error.HTTPError) as error:
+                    opener.open(req)
+                self.assertEqual(error.exception.code, 403)
+            for path in ("/chain-new.json", "/backups/manifest.json", "/../chain-new.json"):
+                with self.assertRaises(urllib.error.HTTPError) as error:
+                    opener.open(base + path)
+                self.assertEqual(error.exception.code, 404)
+            req = urllib.request.Request(base + "/api/parse", data=pm.encode_json({"line": "192.0.2.1:1080:u:p"}),
+                                         headers={"Content-Type": "application/json", "X-Manager-Token": "test-token"})
+            with opener.open(req) as response:
+                self.assertEqual(json.load(response)["host"], "192.0.2.1")
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join()
+
+    def test_manager_launcher_reuses_existing_server(self):
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        command = [sys.executable, str(pm.ROOT / "proxy-manager.py"), "--no-browser", "--root", str(self.root), "--port", str(port)]
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with tempfile.TemporaryFile() as output:
+            process = subprocess.Popen(command, stdout=output, stderr=subprocess.STDOUT, creationflags=pm.NO_WINDOW)
+            try:
+                for _ in range(50):
+                    try:
+                        with opener.open(f"http://127.0.0.1:{port}/api/health", timeout=.3) as response:
+                            self.assertEqual(json.load(response)["root"], str(self.root.resolve()))
+                        break
+                    except OSError:
+                        time.sleep(.05)
+                else:
+                    self.fail("Manager server did not start")
+                second = subprocess.run(command, capture_output=True, timeout=5, creationflags=pm.NO_WINDOW)
+                self.assertEqual(second.returncode, 0, second.stderr)
+                self.assertIn(b"already running", second.stdout)
+                self.assertIsNone(process.poll())
+            finally:
+                process.terminate()
+                process.wait(timeout=5)
+
+
+if __name__ == "__main__":
+    unittest.main()

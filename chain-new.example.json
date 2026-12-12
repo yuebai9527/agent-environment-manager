@@ -1,0 +1,74 @@
+{
+  "log": {
+    "loglevel": "warning"
+  },
+  "inbounds": [
+    {
+      "tag": "in-terminal-socks",
+      "listen": "127.0.0.1",
+      "port": 20010,
+      "protocol": "socks",
+      "settings": {
+        "auth": "noauth",
+        "udp": true
+      }
+    },
+    {
+      "tag": "in-terminal-http",
+      "listen": "127.0.0.1",
+      "port": 20011,
+      "protocol": "http",
+      "settings": {}
+    }
+  ],
+  "outbounds": [
+    {
+      "tag": "out-example",
+      "protocol": "socks",
+      "settings": {
+        "servers": [
+          {
+            "address": "192.0.2.10",
+            "port": 1080,
+            "users": [
+              {
+                "user": "YOUR_SOCKS_USERNAME",
+                "pass": "YOUR_SOCKS_PASSWORD"
+              }
+            ]
+          }
+        ]
+      },
+      "streamSettings": {
+        "sockopt": {
+          "dialerProxy": "v2rayn"
+        }
+      }
+    },
+    {
+      "tag": "v2rayn",
+      "protocol": "socks",
+      "settings": {
+        "servers": [
+          {
+            "address": "127.0.0.1",
+            "port": 10808
+          }
+        ]
+      }
+    }
+  ],
+  "routing": {
+    "domainStrategy": "AsIs",
+    "rules": [
+      {
+        "type": "field",
+        "inboundTag": [
+          "in-terminal-socks",
+          "in-terminal-http"
+        ],
+        "outboundTag": "out-example"
+      }
+    ]
+  }
+}

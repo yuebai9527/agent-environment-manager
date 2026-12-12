@@ -1,0 +1,148 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Agent Environment Manager user guide</title>
+  <link rel="icon" href="/static/img/ai-environment-manager.ico" sizes="any">
+  <link rel="stylesheet" href="/static/css/help.css">
+</head>
+<body>
+  <header class="help-header"><a href="/">← Back to Agent Environment Manager</a><a href="/help" lang="zh-CN">简体中文</a></header>
+  <main>
+    <h1>Agent Environment Manager user guide</h1>
+    <p>Set up a SOCKS exit, connect applications through a local entry, and give Claude Code, Codex, or Gemini CLI a separate login profile.</p>
+    <nav class="toc" aria-label="Contents">
+      <a href="#terms">Key terms</a><a href="#start">Startup and status</a><a href="#node">Add a node</a><a href="#entry">Manage entries</a>
+      <a href="#apply">Save, apply, and test</a><a href="#agent">Agent launchers</a><a href="#restore">Backups and restore</a><a href="#browser">Default browser</a><a href="#troubleshoot">Troubleshooting</a>
+    </nav>
+    <p class="note">Screenshots show the Chinese interface with isolated demonstration data. The IP addresses and credentials are placeholders. Connection status and test results are simulated.</p>
+
+    <section id="terms">
+      <h2>Key terms</h2>
+      <p><strong>Traffic path</strong>　Application or terminal → local Xray entry → upstream proxy → remote SOCKS node → destination.</p>
+      <dl>
+        <dt>SOCKS node and exit IP</dt>
+        <dd>A remote SOCKS proxy accepts an IP or domain, a listening port, and optional credentials. IP nodes use the configured IP as the expected exit. For domain nodes, the manager checks the connection and displays the observed exit IP.</dd>
+        <dt>Local entry, plain SOCKS entry, and terminal entry</dt>
+        <dd>Applications connect to an entry on 127.0.0.1. A plain SOCKS entry provides one SOCKS port. A terminal entry pairs SOCKS and HTTP ports, such as 20010 and 20011, and routes both to the same node. You can generate Agent BATs for that entry as needed.</dd>
+        <dt>HTTP proxy and HTTPS_PROXY</dt>
+        <dd>The variable applies to HTTPS destinations. Its value still uses the protocol of the local proxy, such as <code>http://127.0.0.1:20011</code>. HTTP CONNECT can carry the TLS connection to the destination. Use the HTTP listener for this URL.</dd>
+        <dt>Upstream service, Xray chain, and manager</dt>
+        <dd>The upstream proxy provides the first hop to the remote SOCKS node. The example uses v2rayN at <code>127.0.0.1:10808</code>. The project's Xray process reads <code>chain-new.json</code> and forwards traffic. The manager serves the web UI on port 18765 by default.</dd>
+        <dt>Local and proxy DNS</dt>
+        <dd>With a client such as curl, <code>socks5://</code> resolves the hostname on the client side and <code>socks5h://</code> passes it to the proxy. The web UI's SOCKS test uses <code>socks5://</code>. Its result describes that test request.</dd>
+        <dt>Agent profile</dt>
+        <dd>A separate directory stores a CLI's settings and local credentials. The BAT sets the CLI's profile variable and the proxy variables in the terminal where you run the CLI.</dd>
+      </dl>
+    </section>
+
+    <section id="start">
+      <h2>Start the manager and check status</h2>
+      <ol>
+        <li>Prepare Python 3.11+, Windows Terminal, Xray, and a proxy app with a local SOCKS5 or mixed port. On a fresh copy, copy <code>chain-new.example.json</code> to <code>chain-new.json</code> and replace the example node with your own settings.</li>
+        <li>Run <code>z-run-proxy-manager.bat</code>, which opens <code>http://127.0.0.1:18765/</code> by default. Use <strong>Refresh status</strong> to check the process and ports again.</li>
+        <li><strong>Listening</strong> means the local port is open. <strong>Pending</strong> means the saved configuration needs to be applied. Use the <strong>Test connection</strong> icon beside the node address to check the actual exit.</li>
+        <li>Select an environment name to open its directory, or use the folder button beside a BAT to open the script's directory. Closing the manager leaves the running chain active.</li>
+      </ol>
+      <p>To switch upstreams, select <strong>Configure</strong> on the <strong>Upstream proxy</strong> card, then choose an app. The manager keeps the current port if it is detected and preselects an available port when you switch apps. Use <strong>Advanced settings</strong> to choose a specific port or a different <code>xray.exe</code>. Test internet access to see the exit IP, region, provider, and latency. Save, then apply and restart the chain.</p>
+      <p>Select the upstream icon or title to open the detected graphical client. Use the folder button beside it to open the application's directory.</p>
+      <p>Select <strong>Test</strong> on the upstream card to test the current settings while continuing to use the page. The card saves the latest result and time for that address and port. For a detected v2rayN Xray node it shows the exit chosen by v2rayN during the internet test beside a separate test of the active node. Both show the exit IP, location, and latency.</p>
+      <figure><img src="/help/screenshots/overview.png" alt="Agent Environment Manager overview with its navigation, status cards, and SOCKS node table" loading="lazy"><figcaption>The overview shows the chain, node and entry counts, and upstream port.</figcaption></figure>
+    </section>
+
+    <section id="node">
+      <h2>Add, edit, or delete a SOCKS node</h2>
+      <p>On the home page, <strong>Copy node</strong> copies the upstream node as <code>address:port:username:password</code>. Use the <strong>Copy</strong> button next to a SOCKS or HTTP port under <strong>Local entries</strong> to copy that local proxy's details.</p>
+      <ol>
+        <li>Open <strong>SOCKS nodes</strong> and select <strong>Add node</strong>. Paste <code>192.0.2.77:1080:demo-user:demo-password</code> into the import field, then choose <strong>Parse</strong>. For IPv6, use <code>[2001:db8::10]:1080:USER:PWD</code>. Leave both credential fields empty for an unauthenticated node.</li>
+        <li>Add a searchable <strong>Note</strong> if needed.</li>
+        <li>Select <strong>Save configuration</strong>. The manager validates and backs up the configuration and assigns one SOCKS5 port and one HTTP port.</li>
+      </ol>
+      <figure><img src="/help/screenshots/add-node.png" alt="Add node dialog with a demonstration upstream address, port, and note" loading="lazy"><figcaption>Check the upstream details before saving. The local ports are assigned automatically.</figcaption></figure>
+      <p>Editing a node updates its proxy configuration. Deleting a node removes its entries and routes. Existing Agent BATs stay in place.</p>
+    </section>
+
+    <section id="entry">
+      <h2>Manage local entries and Agent launchers</h2>
+      <ol>
+        <li>Find both assigned ports under <strong>Local address and port</strong>. For an older node with an unauthenticated SOCKS5 listener on 127.0.0.1, use the plus beside HTTP to add the missing port. If the existing entry requires authentication or binds to a different address, you can create a separate local pair.</li>
+        <li>Use the pencil beside a SOCKS5 or HTTP port to edit that port. In <strong>Agent launchers</strong>, use the plus to generate a BAT, the filename with the terminal icon to run it, the editor icon to edit it, and the folder icon to open its directory. Hover or focus the filename to see its absolute path.</li>
+        <li>After applying the configuration, run the generated Agent BAT. Green <code>Proxy: verified exit</code> confirms verification. Red <code>Proxy ERROR</code> indicates a connection or exit IP problem.</li>
+      </ol>
+      <figure><img src="/help/screenshots/entries.png" alt="Numbered SOCKS nodes with notes, listener addresses, and terminal launchers" loading="lazy"><figcaption>Hover over the icons beside each address to see their names. Each entry has its own aligned listener addresses, launcher, and actions.</figcaption></figure>
+      <p>Select <strong>Copy</strong> next to the port you need on the node's row. Paste the <code>address:port:username:password</code> text into another application on this computer. Unauthenticated entries have two empty fields, as in <code>127.0.0.1:20010::</code>. Choose the matching SOCKS5 or HTTP protocol in the destination app.</p>
+      <p>The launcher checks the local listeners and attempts to start the project chain if needed. After verification, it queries IPIP for location and ISP information. That lookup can fail independently of the exit test.</p>
+    </section>
+
+    <section id="apply">
+      <h2>Save, apply, and test</h2>
+      <ol>
+        <li>Saving writes the files. A running chain continues using its loaded configuration. The pending banner stays visible while scrolling until you apply the changes.</li>
+        <li>Choose <strong>Apply &amp; restart chain</strong> when a short service interruption is acceptable. Confirm to restart this project's chain and load the saved file. The upstream proxy stays active.</li>
+        <li>Once the ports are ready, select <strong>Test connection</strong> beside the node address. Each local port shows its own result and latency beside its copy button. The exit IP, location, and ISP appear below the address. Matching exit results show one flag before the node address. Distinct exits keep their flags beside each result. You can search these details and keep working while a test runs. The browser saves the latest results.</li>
+        <li>Use the exit country or region and test-status filters alongside search. <strong>Retest failed</strong> runs only for nodes in the current list whose latest tests failed. Use <strong>Previous result</strong> to find tests from before the configuration changed.</li>
+      </ol>
+      <figure><img src="/help/screenshots/apply.png" alt="Restart chain confirmation dialog" loading="lazy"><figcaption>Confirm to apply the saved configuration and restart the project chain.</figcaption></figure>
+      <figure><img src="/help/screenshots/connection-test.png" alt="Simulated result showing matching HTTP and SOCKS exit IPs" loading="lazy"><figcaption>Example of both protocols passing the exit check.</figcaption></figure>
+    </section>
+
+    <section id="agent">
+      <h2>Manage Agent environments and launchers</h2>
+      <ol>
+        <li>Open <strong>Agent environments</strong> and choose <strong>New environment</strong>. Select a provider and a parent folder. Review the suggested subfolder before creating it.</li>
+        <li>Choose <strong>Register existing environment</strong> and use the Windows picker to select a folder or Agent BAT. Verify the detected provider and folder before registering. Importing a BAT uses the environment information only.</li>
+        <li>Choose <strong>Generate BAT</strong> on the environment row. Select one or more terminal entries and review the IPs, ports, and filenames before generating. You can also choose an existing environment from the <strong>SOCKS nodes</strong> page.</li>
+        <li>Select a BAT filename to open the terminal. Check the cyan Agent path and green proxy result, then sign in on first use. All BATs for this environment use the same profile and sign-in, with their own proxy entries.</li>
+        <li>Click an environment name to open its folder. Use <strong>View launchers</strong> to see changes, run or edit a BAT, or open its folder. Confirming <strong>Remove record</strong> keeps the environment folder, credentials, and BAT files.</li>
+      </ol>
+      <p>The <strong>Terminal settings</strong> and <strong>Editor settings</strong> buttons show the current applications' icons. Hover to see the full executable path. Each dialog opens with that path filled in. Choose a <code>wt.exe</code> or editor executable. To go back to Windows Terminal or Notepad, select <strong>Restore default</strong> and save.</p>
+      <figure><img src="/help/screenshots/agent-registration.png" alt="Registration dialog showing the provider and environment folder detected from a selected BAT" loading="lazy"><figcaption>Review the detected environment before registering.</figcaption></figure>
+      <figure><img src="/help/screenshots/agent.png" alt="Batch launcher dialog showing two selected terminal entries and their BAT filename previews" loading="lazy"><figcaption>Both launchers use the same Agent environment with different proxy entries.</figcaption></figure>
+      <dl>
+        <dt>Claude Code · <code>claude</code></dt><dd><code>CLAUDE_CONFIG_DIR</code> points to the chosen directory. The profile selects claude.ai login. The BAT sets <code>BROWSER</code> to <code>Z:\Program Files\Google\Chrome\Application\chrome.exe</code>.</dd>
+        <dt>Codex · <code>codex</code></dt><dd><code>CODEX_HOME</code> points to the chosen directory. Its <code>config.toml</code> selects ChatGPT login and file credentials, stored in <code>auth.json</code>.</dd>
+        <dt>Gemini CLI · <code>gemini</code></dt><dd><code>GEMINI_CLI_HOME</code> points to a parent directory with a <code>.gemini</code> subdirectory. The BAT sets <code>BROWSER=www-browser</code> and <code>NO_BROWSER=true</code> for manual browser authorization.</dd>
+      </dl>
+      <p><strong>Antigravity CLI (agy)</strong> appears as the <strong>Current Windows environment</strong>. Open its default settings folder directly from the table at <code>%USERPROFILE%\.gemini\antigravity-cli</code>. After verifying the proxy in a generated BAT, run <code>agy</code>. <a href="https://antigravity.google/docs/cli/using/" rel="noopener noreferrer">Google settings documentation</a></p>
+      <p><strong>Antigravity ACP (isolated sign-in)</strong> gives each account a separate directory and BAT. Open the corresponding BAT and run <code>agy-acp-login</code> after proxy verification. Configure the generated <code>command</code> and <code>args</code> in your ACP client. The token stays in that profile's <code>antigravity-acp/antigravity-oauth-token</code> file. Requires agy 1.5.25 or newer on Windows.</p>
+      <p>Check the browser account when authorizing a CLI. Each generated Agent BAT retains the IP and ports in use at generation time. If the entry changes, generate a new BAT.</p>
+    </section>
+
+    <section id="restore">
+      <h2>Find and restore a backup</h2>
+      <ol>
+        <li>Open <strong>Backups &amp; restore</strong>. For a bad edit, choose the snapshot from before that edit. A pre-restart snapshot reflects the files as they were saved when you applied.</li>
+        <li>Select the row's restore action, verify the backup ID, and confirm. The manager backs up the current files before restoring the configuration and managed BATs.</li>
+        <li>Review the restored configuration, then apply it when ready and test the entry again.</li>
+      </ol>
+      <figure><img src="/help/screenshots/restore.png" alt="Restore confirmation showing the backup ID and apply guidance" loading="lazy"><figcaption>The restore dialog identifies the selected backup. Applying is a separate step.</figcaption></figure>
+      <p>The project's <code>backups</code> directory can contain SOCKS credentials. Independent Agent BATs and login profiles are stored separately.</p>
+    </section>
+
+    <section id="browser">
+      <h2>Set NullBrowser and restore the Windows defaults</h2>
+      <ol>
+        <li>Select <strong>Block apps from opening the browser</strong>. Proxy Desk saves the current user's HTTP and HTTPS associations, registers <strong>Proxy Desk NullBrowser</strong>, and opens Windows Default apps. Select Proxy Desk NullBrowser for both protocols. On Windows 10, use the option to choose defaults by protocol. On Windows 11, search for the protocols in Default apps.</li>
+        <li>Return to Proxy Desk to check both settings. NullBrowser handles links sent to the default browser silently. Programs that launch a specific browser or embed their own browser can still display web pages.</li>
+        <li>Select <strong>Open URL log</strong> to view the file in your text editor. Intercepted links are recorded with timestamps and full URLs. The file is at <code>%LOCALAPPDATA%\ProxyDesk\NullBrowser\urls.txt</code>. One previous log is kept when the size limit is reached. URLs may contain sign-in credentials, so review the contents before sharing.</li>
+        <li>When either protocol points to NullBrowser, the same button becomes <strong>Restore browser</strong> and the status is highlighted. Restore HTTP and HTTPS in Windows Settings using the apps listed in the dialog. Proxy Desk reads both associations again when you return.</li>
+      </ol>
+      <p>While NullBrowser is active, open Chrome or Edge directly and enter the local address printed by the launcher. You can also run <code>z-open-browser-restore-settings.bat</code> to open Windows Default apps without a browser.</p>
+    </section>
+
+    <section id="troubleshoot">
+      <h2>Troubleshooting</h2>
+      <dl>
+        <dt>PowerShell blocks the terminal startup script</dt><dd>Run the manager under the Windows account that opens the BAT. When it detects a repairable restriction, the sidebar shows <strong>Repair script restrictions</strong>. Review the changes, verify the listed files are from a trusted version, and choose <strong>Repair now</strong>. Close the failed terminal and reopen the original BAT. Contact your administrator if Group Policy controls script execution.</dd>
+        <dt>Manager does not open</dt><dd>Check the launch window for a Python or port error. Open the default loopback URL, or use the port passed with <code>--port</code>.</dd>
+        <dt>Validation or port error</dt><dd>Check the Xray path in upstream settings, the route, and the IP. Local ports must be unique, available, and between 1 and 65535.</dd>
+        <dt>Listening with no external connection</dt><dd>Test the upstream proxy's internet access, then test the entry and verify the SOCKS credentials. For a failed restart, read <code>chain-new.err.log</code> in the project directory.</dd>
+        <dt>Unexpected exit IP</dt><dd>Review the BAT's ports, the entry's node, and any pending changes. Check whether the BAT was generated before an IP or port change.</dd>
+        <dt>Existing directory or BAT</dt><dd>Pick a new last directory name and verify the preview. To use an already configured account, open its existing BAT.</dd>
+        <dt>Gemini reports an authentication override</dt><dd>Check for a project-level authentication setting in <code>.env</code> or <code>.gemini/settings.json</code>. Run the isolated CLI from a directory without the override.</dd>
+      </dl>
+    </section>
+  </main>
+</body>
+</html>

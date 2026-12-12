@@ -1,0 +1,334 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AI环境管理器</title>
+  <link rel="icon" href="/static/img/ai-environment-manager.ico" sizes="any">
+  <link rel="stylesheet" href="/static/css/proxy-manager.css">
+  <script defer src="/static/js/proxy-manager.js"></script>
+</head>
+<body>
+  <aside class="sidebar">
+    <div class="brand"><img class="brand-mark" src="/static/img/ai-environment-manager.png" alt=""><span data-i18n="title">AI环境管理器</span></div>
+    <nav aria-label="Navigation">
+      <button class="nav-button active" data-tab="nodes" data-icon="network" data-i18n="nodes"></button>
+      <button class="nav-button" data-tab="agentEnvironments" data-icon="terminal" data-i18n="agentEnvironments"></button>
+      <button class="nav-button" data-tab="backups" data-icon="archive" data-i18n="backups"></button>
+      <a id="help-link" class="nav-button help-link" href="/help" data-icon="help" data-i18n="helpGuide"></a>
+    </nav>
+    <div class="folder-shortcuts"><button type="button" id="terminal-policy" data-icon="shield" data-i18n="repairTerminalPolicy"></button></div>
+    <div class="sidebar-bottom"><span class="local-mark">127.0.0.1</span><p data-i18n="localOnly"></p><label for="language" data-i18n="language"></label><select id="language"><option value="zh">简体中文</option><option value="en">English</option></select></div>
+  </aside>
+  <main>
+    <div id="pending" class="notice pending-notice hidden"><span role="status" data-i18n="pendingNotice"></span></div>
+    <header class="workspace-header">
+      <h1 data-i18n="title"></h1>
+      <section class="browser-tools" aria-labelledby="browser-tools-title">
+        <div class="browser-summary">
+          <h2 id="browser-tools-title"><span class="browser-title"><span id="browser-marks" aria-hidden="true"></span><span data-i18n="browserTools"></span></span><span id="browser-state" class="browser-state hidden" role="status"></span></h2>
+          <p id="browser-status"></p>
+        </div>
+        <div class="browser-actions">
+          <button id="browser-toggle" type="button" class="primary" data-icon="block" data-i18n="browserEnable" disabled></button>
+          <button type="button" class="secondary" data-browser-action="open-log" data-icon="file" data-i18n="browserOpenLog"></button>
+          <button type="button" class="secondary" data-browser-action="clear-log" data-icon="trash" data-i18n="browserClearLog"></button>
+        </div>
+      </section>
+      <div class="header-actions">
+        <div class="header-cluster">
+          <button type="button" class="secondary" data-script-app="terminal" data-icon="terminal" data-i18n="scriptTerminal"></button>
+          <button type="button" class="secondary" data-script-app="editor" data-icon="edit" data-i18n="scriptEditor"></button>
+        </div>
+        <div class="header-cluster">
+          <button id="refresh" class="secondary" data-icon="refresh" data-i18n="refresh"></button>
+          <button id="apply" class="primary" data-icon="power" data-i18n="apply"></button>
+        </div>
+      </div>
+    </header>
+    <section class="metrics" aria-label="Status">
+      <article class="metric-chain"><span class="metric-label" data-icon="chart" data-i18n="chainStatus"></span><strong id="chain-status">—</strong><small id="chain-detail"></small></article>
+      <article class="metric-nodes"><span class="metric-label" data-icon="network" data-i18n="socksNodes"></span><strong id="node-count">—</strong><small data-i18n="nodesCaption"></small></article>
+      <article class="metric-entries"><span class="metric-label" data-icon="terminal" data-i18n="terminalEntries"></span><strong id="entry-count">—</strong><small data-i18n="entriesCaption"></small></article>
+      <article class="upstream-metric">
+        <div class="upstream-heading">
+          <div class="upstream-app-actions">
+            <button id="upstream-label" type="button" class="metric-label upstream-app-link" data-icon="plug" data-i18n="upstream" disabled></button>
+            <button id="upstream-app-folder" type="button" class="icon-button" data-icon="folder" aria-label="Open upstream app folder" disabled></button>
+          </div>
+          <span id="upstream-last-test"></span>
+          <div class="upstream-card-actions">
+            <button id="upstream-test-current" type="button" class="text-button upstream-test-button" data-icon="chart" data-i18n="upstreamQuickTest" disabled></button>
+            <button id="upstream-configure" type="button" class="text-button" data-i18n="upstreamConfigure"></button>
+          </div>
+        </div>
+        <div class="upstream-status-line">
+          <strong id="upstream-status">—</strong>
+          <small id="upstream-detail"></small>
+        </div>
+        <div id="upstream-card-result" class="upstream-probe" role="status">
+          <div class="upstream-probe-item"></div>
+          <div class="upstream-probe-item"></div>
+        </div>
+      </article>
+    </section>
+    <div id="manager-notices" class="notice hidden" role="status"></div>
+    <section class="panel">
+      <div class="panel-header">
+        <h2 id="panel-title"></h2>
+        <div class="panel-search">
+          <div class="search-field"><span data-icon="search" aria-hidden="true"></span><input id="search" type="search" data-placeholder="search" aria-label="Search"></div>
+          <span id="result-count"></span>
+        </div>
+        <div id="node-filters" class="node-filters hidden">
+          <select id="node-region-filter" class="illustrated-select" aria-label="Country or region">
+            <button type="button"><selectedcontent></selectedcontent></button>
+            <option value="" data-i18n="allRegions"></option>
+          </select>
+          <select id="node-test-filter" aria-label="Test status">
+            <option value="" data-i18n="allTestStatuses"></option>
+            <option value="passed" data-i18n="passed"></option>
+            <option value="failed" data-i18n="failed"></option>
+            <option value="incomplete" data-i18n="testIncomplete"></option>
+            <option value="stale" data-i18n="previousTest"></option>
+            <option value="untested" data-i18n="testUntested"></option>
+          </select>
+        </div>
+        <p id="panel-caption"></p>
+        <div class="panel-actions">
+          <button id="retry-failed" type="button" class="secondary hidden" data-icon="refresh" disabled></button>
+          <button id="agent-scan" type="button" class="text-button hidden" data-icon="search" data-i18n="scanAgentScripts"></button>
+          <button id="agent-register" type="button" class="secondary hidden" data-icon="folder" data-i18n="registerEnvironment"></button>
+          <button id="add" class="primary" data-icon="plus"></button>
+        </div>
+      </div>
+      <span id="retest-announcement" class="sr-only" role="status"></span>
+      <span id="node-order-announcement" class="sr-only" role="status"></span>
+      <div id="table-container" class="table-scroll"></div>
+      <div id="node-order-actions" popover role="group">
+        <button type="button" class="secondary" data-node-move="up" data-icon="up" data-i18n="nodeMoveUp"></button>
+        <button type="button" class="secondary" data-node-move="down" data-icon="down" data-i18n="nodeMoveDown"></button>
+      </div>
+    </section>
+    <footer><span data-i18n="configFile"></span><code id="config-path"></code><span data-i18n="saveNote"></span></footer>
+  </main>
+  <div id="toast" role="status" class="toast hidden"></div>
+  <div id="tooltip" role="tooltip" class="tooltip" hidden></div>
+  <template id="script-windows-template"><section class="script-windows-popup" role="group">
+    <header class="script-windows-header">
+      <div class="script-windows-logo" aria-hidden="true"></div><strong class="script-windows-heading"></strong>
+      <button type="button" class="icon-button" data-pin-window-panel aria-pressed="false"></button>
+      <button type="button" class="icon-button" data-close-window-panel></button>
+    </header>
+    <div class="script-windows-list"></div>
+    <form class="script-window-editor hidden">
+      <label><span data-i18n="agentWindowAlias"></span><input name="alias" maxlength="80" autocomplete="off" data-placeholder="agentWindowAliasPlaceholder"></label>
+      <p class="form-error" role="alert"></p>
+      <div class="script-window-editor-actions">
+        <button type="button" class="secondary" data-cancel-window-alias data-i18n="cancel"></button>
+        <button type="submit" class="primary" data-i18n="save"></button>
+      </div>
+    </form>
+    <code class="script-window-path"></code>
+  </section></template>
+  <dialog id="loading" class="loading hidden" aria-live="polite"><div class="spinner"></div><p data-i18n="loading"></p></dialog>
+
+  <dialog id="node-dialog">
+    <form id="node-form" autocomplete="off">
+      <div class="dialog-heading"><div><p class="eyebrow" data-i18n="nodeSettings"></p><h2 id="node-dialog-title"></h2></div><button type="button" class="close" data-close="node-dialog" aria-label="Close">×</button></div>
+      <input name="id" type="hidden">
+      <div id="import-section" class="import-section"><label for="node-line" data-i18n="quickImport"></label><div class="inline"><input id="node-line" type="text" autocomplete="off" spellcheck="false" placeholder="HOST:PORT:USER:PWD"><button id="parse" type="button" class="secondary" data-icon="parse" data-i18n="parse"></button></div><small data-i18n="parseHint"></small></div>
+      <div class="form-grid"><label><span data-i18n="host"></span><input name="host" required autocomplete="off" placeholder="203.0.113.33"></label><label><span data-i18n="remotePort"></span><input name="port" type="number" min="1" max="65535" required></label><label><span data-i18n="username"></span><input name="username" autocomplete="off"></label><label><span data-i18n="password"></span><input name="proxyCredential" type="text" autocomplete="off" autocapitalize="off" spellcheck="false"></label></div>
+      <label class="node-note-field"><span data-i18n="nodeNote"></span><textarea name="note" rows="2" maxlength="500"></textarea></label>
+      <p id="node-create-hint" class="form-note" data-i18n="autoTerminalHint"></p>
+      <p class="form-note" data-i18n="nodeSaveHint"></p><p id="node-error" class="form-error" role="alert"></p>
+      <div class="dialog-actions"><button type="button" class="secondary" data-icon="close" data-close="node-dialog" data-i18n="cancel"></button><button class="primary" type="submit" data-icon="check" data-i18n="save"></button></div>
+    </form>
+  </dialog>
+
+  <dialog id="note-dialog">
+    <form id="note-form">
+      <div class="dialog-heading"><div><h2 data-i18n="editNodeNote"></h2><p id="note-target" class="address"></p><code id="note-target-directory" class="script-name" hidden></code></div><button type="button" class="close" data-close="note-dialog" aria-label="Close">×</button></div>
+      <input name="id" type="hidden">
+      <label class="node-note-field"><span data-i18n="nodeNote"></span><textarea name="note" rows="4" maxlength="500"></textarea></label>
+      <p id="note-error" class="form-error" role="alert"></p>
+      <div class="dialog-actions"><button type="button" class="secondary" data-icon="close" data-close="note-dialog" data-i18n="cancel"></button><button type="submit" class="primary" data-icon="check" data-i18n="save"></button></div>
+    </form>
+  </dialog>
+
+  <dialog id="entry-dialog">
+    <form id="entry-form">
+      <div class="dialog-heading"><div><p class="eyebrow" data-i18n="entrySettings"></p><h2 id="entry-dialog-title"></h2></div><button type="button" class="close" data-close="entry-dialog" aria-label="Close">×</button></div>
+      <input name="id" type="hidden">
+      <input name="nodeId" type="hidden">
+      <p class="entry-target"><span data-i18n="entryTarget"></span><strong id="entry-target-address" class="address"></strong><small id="entry-target-variant" class="hidden"></small></p>
+      <div id="entry-port-fields" class="form-grid">
+        <label id="entry-socks-field"><span data-i18n="socksPort"></span><input name="socksPort" type="number" min="1" max="65535" required></label>
+        <label id="entry-http-field"><span data-i18n="httpPort"></span><input name="httpPort" type="number" min="1" max="65535" required></label>
+      </div>
+      <p id="entry-edit-hint" class="form-note" data-i18n="entrySaveHint"></p>
+      <p id="entry-script-hint" class="form-note" data-i18n="entryScriptHint"></p>
+      <p id="entry-error" class="form-error" role="alert"></p>
+      <div class="dialog-actions"><button type="button" id="entry-delete" class="text-button danger-text hidden" data-action="entry-delete" data-icon="trash" data-i18n="deleteEntry"></button><button type="button" class="secondary" data-icon="close" data-close="entry-dialog" data-i18n="cancel"></button><button type="submit" class="primary" data-icon="check" data-i18n="save"></button></div>
+    </form>
+  </dialog>
+
+  <dialog id="agent-dialog">
+    <form id="agent-form">
+      <div class="dialog-heading"><h2 data-i18n="generateAgentScript"></h2><button type="button" class="close" data-close="agent-dialog" aria-label="Close">&times;</button></div>
+      <input name="id" type="hidden">
+      <p class="agent-target"><span data-i18n="agentTargetIp"></span><strong id="agent-target-ip" class="address"></strong></p>
+      <div class="agent-environment-picker">
+        <label>
+          <span data-i18n="agentEnvironment"></span>
+          <select name="environmentId" class="illustrated-select" required>
+            <button type="button"><selectedcontent></selectedcontent></button>
+          </select>
+        </label>
+        <button id="agent-create-environment" type="button" class="secondary" data-icon="plus" data-i18n="newAgentEnvironment"></button>
+      </div>
+      <p id="agent-existing-home" class="form-note hidden"></p>
+      <p class="form-note"><span data-i18n="agentScriptPreview"></span><br><strong id="agent-script-preview" class="script-name"></strong></p>
+      <p id="agent-error" class="form-error" role="alert"></p>
+      <div class="dialog-actions"><button type="button" class="secondary" data-icon="close" data-close="agent-dialog" data-i18n="cancel"></button><button type="submit" class="primary" data-icon="terminal" data-i18n="generateNewScript"></button></div>
+    </form>
+  </dialog>
+
+  <dialog id="environment-dialog">
+    <form id="environment-form">
+      <div class="dialog-heading"><h2 id="environment-title"></h2><button type="button" class="close" data-close="environment-dialog" aria-label="Close">&times;</button></div>
+      <input name="id" type="hidden">
+      <input name="parent" type="hidden">
+      <input name="expectedHome" type="hidden">
+      <div id="environment-profile-fields">
+        <label>
+          <span data-i18n="environmentVendor"></span>
+          <select name="agent" class="illustrated-select">
+            <button type="button"><selectedcontent></selectedcontent></button>
+            <option value="claude">Anthropic · Claude Code</option>
+            <option value="codex">OpenAI · Codex</option>
+            <option value="gemini">Google · Gemini CLI</option>
+            <option value="antigravity-acp" data-i18n="environmentVendorAcp"></option>
+          </select>
+        </label>
+        <div class="environment-picker-row">
+          <div><span data-i18n="environmentParentFolder"></span><code id="environment-parent-display"></code></div>
+          <button id="environment-parent-pick" type="button" class="secondary" data-icon="folder" data-i18n="chooseParentFolder"></button>
+        </div>
+        <div class="environment-directory-preview" aria-live="polite">
+          <span data-i18n="environmentWillCreate"></span><code id="environment-directory-preview"></code>
+          <small id="environment-home-hint"></small>
+        </div>
+      </div>
+      <p id="environment-fixed-home" class="agent-target hidden"></p>
+      <label id="environment-rename-field"><span data-i18n="environmentNameOptional"></span><input name="name" maxlength="80" autocomplete="off"></label>
+      <p id="environment-error" class="form-error" role="alert"></p>
+      <div class="dialog-actions"><button type="button" class="secondary" data-icon="close" data-close="environment-dialog" data-i18n="cancel"></button><button id="environment-submit" type="submit" class="primary" data-icon="check" data-i18n="save"></button></div>
+    </form>
+  </dialog>
+
+  <dialog id="environment-register-dialog">
+    <form id="environment-register-form">
+      <div class="dialog-heading"><h2 data-i18n="registerEnvironment"></h2><button type="button" class="close" data-close="environment-register-dialog" aria-label="Close">&times;</button></div>
+      <input name="source" type="hidden"><input name="path" type="hidden">
+      <input name="expectedAgent" type="hidden"><input name="expectedHome" type="hidden">
+      <div class="environment-import-actions">
+        <button id="register-directory-pick" type="button" class="secondary" data-icon="folder" data-i18n="chooseEnvironmentDirectory"></button>
+        <button id="register-bat-pick" type="button" class="secondary" data-icon="file" data-i18n="importAgentBat"></button>
+      </div>
+      <p class="form-note" data-i18n="environmentRegisterHint"></p>
+      <div id="register-selection" class="environment-picker-row hidden"><div><span data-i18n="environmentSelectedSource"></span><code id="register-source-display"></code></div></div>
+      <div id="register-detected" class="environment-directory-preview hidden" aria-live="polite">
+        <span data-i18n="environmentDetected"></span><strong id="register-agent-display"></strong>
+        <code id="register-home-display"></code>
+      </div>
+      <p id="register-environment-error" class="form-error" role="alert"></p>
+      <div class="dialog-actions"><button type="button" class="secondary" data-icon="close" data-close="environment-register-dialog" data-i18n="cancel"></button><button type="submit" class="primary" data-icon="check" data-i18n="confirmEnvironmentRegistration" disabled></button></div>
+    </form>
+  </dialog>
+
+  <dialog id="environment-generate-dialog">
+    <form id="environment-generate-form">
+      <div class="dialog-heading"><h2 data-i18n="generateAgentScript"></h2><button type="button" class="close" data-close="environment-generate-dialog" aria-label="Close">&times;</button></div>
+      <input name="id" type="hidden">
+      <p id="environment-generate-target" class="agent-target"></p>
+      <fieldset class="environment-targets"><legend data-i18n="selectAgentTargets"></legend><div id="environment-target-list"></div></fieldset>
+      <div id="environment-preview" aria-live="polite"></div>
+      <p id="environment-generate-error" class="form-error" role="alert"></p>
+      <div class="dialog-actions"><button type="button" class="secondary" data-icon="close" data-close="environment-generate-dialog" data-i18n="cancel"></button><button type="submit" class="primary" data-icon="terminal" data-i18n="generateNewScript"></button></div>
+    </form>
+  </dialog>
+
+  <dialog id="environment-scripts-dialog">
+    <div class="dialog-heading"><h2 data-i18n="environmentScripts"></h2><button type="button" class="close" data-close="environment-scripts-dialog" aria-label="Close">&times;</button></div>
+    <p id="environment-scripts-target" class="agent-target"></p>
+    <div id="environment-script-list"></div>
+    <div class="dialog-actions"><button id="environment-open-scripts" type="button" class="secondary" data-open-folder="agent-scripts" data-icon="folder" data-i18n="openAgentScriptFolder"></button><button type="button" class="primary" data-icon="check" data-close="environment-scripts-dialog" data-i18n="close"></button></div>
+  </dialog>
+  <dialog id="upstream-dialog" aria-labelledby="upstream-title">
+    <form id="upstream-form">
+      <div class="dialog-heading"><h2 id="upstream-title" data-i18n="upstream"></h2><button type="button" class="close" data-close="upstream-dialog" aria-label="Close">&times;</button></div>
+      <div class="upstream-settings-region">
+        <div id="upstream-settings">
+          <p id="upstream-setup" class="form-note hidden" data-i18n="upstreamSetup"></p>
+          <label class="checkbox-inline"><input name="direct" type="checkbox"> <span data-i18n="upstreamDirect"></span></label>
+          <label for="upstream-candidate" data-i18n="upstreamDetected"></label>
+          <div class="inline">
+            <select id="upstream-candidate" class="illustrated-select">
+              <button type="button"><selectedcontent></selectedcontent></button>
+              <option value="" data-i18n="upstreamManual"></option>
+            </select>
+            <button id="upstream-detect" type="button" class="secondary" data-icon="refresh" data-i18n="upstreamDetect"></button>
+          </div>
+          <p id="upstream-detection-status" class="form-note" role="status"></p>
+          <details id="upstream-advanced">
+            <summary data-i18n="upstreamAdvanced"></summary>
+            <label for="upstream-listener" data-i18n="upstreamListeners"></label>
+            <select id="upstream-listener"><option value="" data-i18n="upstreamManual"></option></select>
+            <div class="upstream-endpoint">
+              <label><span data-i18n="upstreamHost"></span><input name="host" type="text" autocomplete="off" spellcheck="false" required></label>
+              <label><span data-i18n="upstreamPort"></span><input name="port" type="number" min="1" max="65535" required></label>
+            </div>
+            <label for="upstream-core" data-i18n="upstreamCore"></label>
+            <div class="inline">
+              <input id="upstream-core" name="core" type="text" autocomplete="off" spellcheck="false" required>
+              <button id="upstream-pick-core" type="button" class="secondary" data-icon="folder" data-i18n="chooseScriptApp"></button>
+            </div>
+          </details>
+          <p class="form-note" data-i18n="upstreamSaveHint"></p>
+          <div id="upstream-test-result" class="upstream-probe" role="status"></div>
+          <p id="upstream-error" class="form-error" role="alert"></p>
+          <div class="dialog-actions">
+            <button id="upstream-test" type="button" class="secondary upstream-test-button" data-icon="chart" data-i18n="upstreamTest"></button>
+            <button type="button" class="secondary" data-icon="close" data-close="upstream-dialog" data-i18n="cancel"></button>
+            <button type="submit" class="primary" data-icon="check" data-i18n="save"></button>
+          </div>
+        </div>
+        <div id="upstream-detection-mask" class="hidden" role="status">
+          <div class="spinner" aria-hidden="true"></div>
+          <span data-i18n="upstreamDetecting"></span>
+        </div>
+      </div>
+    </form>
+  </dialog>
+  <dialog id="script-apps-dialog" aria-labelledby="script-app-title">
+    <form id="script-apps-form">
+      <div class="dialog-heading"><h2 id="script-app-title"></h2><button type="button" class="close" data-close="script-apps-dialog" aria-label="Close">&times;</button></div>
+      <input type="hidden" name="field">
+      <label for="script-app-path" data-i18n="scriptAppPath"></label>
+      <div class="inline">
+        <input id="script-app-path" name="path" type="text" autocomplete="off" spellcheck="false" autofocus>
+        <button id="script-app-pick" type="button" class="secondary" data-icon="folder" data-i18n="chooseScriptApp"></button>
+      </div>
+      <p id="script-app-default" class="form-note"></p>
+      <p id="script-apps-error" class="form-error" role="alert"></p>
+      <div class="dialog-actions">
+        <button id="script-app-reset" type="button" class="secondary" data-icon="restore" data-i18n="scriptAppReset"></button>
+        <button type="button" class="secondary" data-icon="close" data-close="script-apps-dialog" data-i18n="cancel"></button>
+        <button type="submit" class="primary" data-icon="check" data-i18n="save"></button>
+      </div>
+    </form>
+  </dialog>
+  <dialog id="action-dialog"><div class="dialog-heading"><h2 id="action-title"></h2><button type="button" class="close" data-close="action-dialog" aria-label="Close">×</button></div><p id="action-description" class="action-description"></p><div id="action-detail"></div><div class="dialog-actions"><button id="action-cancel" class="secondary" data-icon="close" data-close="action-dialog" data-i18n="cancel"></button><button id="action-confirm" class="primary" data-icon="check" data-i18n="confirm"></button></div></dialog>
+</body>
+</html>
