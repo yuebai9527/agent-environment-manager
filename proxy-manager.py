@@ -2516,6 +2516,8 @@ if ($link.TargetPath -ne $target -or $link.WorkingDirectory -ne $directory -or $
 
 
 def main():
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="backslashreplace")
     set_launcher_console_brand()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)

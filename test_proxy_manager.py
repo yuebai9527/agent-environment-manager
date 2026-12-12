@@ -36,7 +36,18 @@ SPEC.loader.exec_module(pm)
 class ManagerTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="proxy-manager-test-")
-        self.root = Path(self.temp.name)
+        self.root = Path(self.temp.name).resolve()
+        (self.root / "xray.exe").touch()
+        run_process = pm.run_process
+
+        def run_fixture_process(command, *args, **kwargs):
+            if Path(command[0]).name.casefold() == "xray.exe" and list(command[1:3]) == ["run", "-test"]:
+                return ""
+            return run_process(command, *args, **kwargs)
+
+        process_patch = patch.object(pm, "run_process", side_effect=run_fixture_process)
+        process_patch.start()
+        self.addCleanup(process_patch.stop)
         for name in ["start-chain-new.bat", "stop-chain-new.bat", "use-proxy-new.ps1", "agent-login-isolation.ps1"]:
             shutil.copyfile(pm.ROOT / name, self.root / name)
         # Fixed synthetic fixture: tests must not depend on the user's current nodes/credentials.
@@ -1402,6 +1413,9 @@ class ManagerTests(unittest.TestCase):
                             self.assertEqual(json.load(response)["root"], str(self.root.resolve()))
                         break
                     except OSError:
+                        if process.poll() is not None:
+                            output.seek(0)
+                            self.fail(output.read().decode("utf-8", errors="replace"))
                         time.sleep(.05)
                 else:
                     self.fail("Manager server did not start")
