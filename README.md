@@ -17,13 +17,13 @@
 
 示例使用文档专用 IP、演示目录和占位会话 ID。
 
+**工作台与 Codex TUI**。左侧浮窗中高亮的「功能开发」对应右侧 Windows Terminal 中的同名标签。右侧是真实运行的 Codex TUI，使用本地演示响应展示示例项目的目录结构。
+
+[![完整工作台页面与 Codex TUI 并排显示，浮窗中高亮功能开发窗口](help/screenshots/readme-nodes.png)](help/screenshots/readme-nodes.png)
+
 **Agent 环境**页集中管理 Claude Code、Codex 和 Antigravity（`agy`）的配置目录，可为同一环境生成多个节点的 BAT。
 
 [![Agent环境管理器的完整环境管理页面，列出 Claude Code、Codex 和 Antigravity](help/screenshots/readme-environments.png)](help/screenshots/readme-environments.png)
-
-**SOCKS 节点**页显示各 Agent 的关联节点和启动脚本，浮窗内可切换、关闭或恢复对应的 Windows Terminal 窗口。
-
-[![Agent环境管理器的完整节点页面，打开了 Windows Terminal 窗口管理浮层](help/screenshots/readme-nodes.png)](help/screenshots/readme-nodes.png)
 
 ## 节点与入口
 
