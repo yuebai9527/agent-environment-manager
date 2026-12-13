@@ -17,17 +17,13 @@
 
 示例使用文档专用 IP、演示目录和占位会话 ID。
 
-**SOCKS 节点**页显示本地端口、连接测试结果、关联环境和启动脚本。
+**Agent 环境**页集中管理 Claude Code、Codex 和 Antigravity（`agy`）的配置目录，可为同一环境生成多个节点的 BAT。
 
-[![SOCKS 节点列表，包含出口和端口的检测结果](help/screenshots/readme-nodes.png)](help/screenshots/readme-nodes.png)
+[![Agent环境管理器的完整环境管理页面，列出 Claude Code、Codex 和 Antigravity](help/screenshots/readme-environments.png)](help/screenshots/readme-environments.png)
 
-**Agent 环境**页集中管理配置目录，并可为同一环境生成多个节点的 BAT。
+**SOCKS 节点**页显示各 Agent 的关联节点和启动脚本，浮窗内可切换、关闭或恢复对应的 Windows Terminal 窗口。
 
-[![Agent 环境列表，显示目录和已生成的脚本](help/screenshots/readme-environments.png)](help/screenshots/readme-environments.png)
-
-**Windows Terminal 浮窗**区分前台、后台和已关闭的记录，并展示窗口别名、工作目录和启动参数。
-
-[![Windows Terminal 浮窗，包含前台、后台和已关闭的记录](help/screenshots/readme-terminal-windows.png)](help/screenshots/readme-terminal-windows.png)
+[![Agent环境管理器的完整节点页面，打开了 Windows Terminal 窗口管理浮层](help/screenshots/readme-nodes.png)](help/screenshots/readme-nodes.png)
 
 ## 节点与入口
 
