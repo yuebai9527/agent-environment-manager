@@ -223,6 +223,9 @@ class WindowsDesktop:
     def request_close(self, hwnd):
         return bool(self.post_message(hwnd, 0x0010, 0, 0))  # WM_CLOSE
 
+    def request_minimize(self, hwnd):
+        return bool(self.show_window(hwnd, 7))  # SW_SHOWMINNOACTIVE
+
     def hooks(self, on_foreground):
         @self.event_proc
         def receive(_hook, event, hwnd, *_):
@@ -366,6 +369,33 @@ class AgentWindows:
             if not row or row.get("closed") or not self.desktop.owns(row["hwnd"], identifier):
                 return None
             return self.desktop.request_close(row["hwnd"])
+
+    def minimize_all(self):
+        minimized = failed = 0
+        pending = {}
+        with self.condition:
+            for identifier, row in self.managed.items():
+                hwnd = row["hwnd"]
+                if row.get("closed") or not self.desktop.owns(hwnd, identifier) or self.desktop.is_iconic(hwnd):
+                    continue
+                if self.desktop.request_minimize(hwnd):
+                    pending[identifier] = hwnd
+                else:
+                    failed += 1
+
+        # ShowWindowAsync queues the change. Give Terminal time to apply it before reporting the result.
+        deadline = time.monotonic() + 0.5
+        while pending:
+            for identifier, hwnd in list(pending.items()):
+                if not self.desktop.owns(hwnd, identifier):
+                    del pending[identifier]
+                elif self.desktop.is_iconic(hwnd):
+                    del pending[identifier]
+                    minimized += 1
+            if not pending or time.monotonic() >= deadline:
+                break
+            time.sleep(0.025)
+        return {"minimized": minimized, "failed": failed + len(pending)}
 
     def agent_directory(self, identifier, row, now):
         profile = row.get("profile")

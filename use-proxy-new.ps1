@@ -11,6 +11,13 @@
     [switch]$IsolateAgentLogin
 )
 
+# An interactive WT tab can inherit non-interactive defaults from the workbench launcher.
+if ($env:WT_SESSION -and -not [Console]::IsInputRedirected -and -not [Console]::IsOutputRedirected) {
+    [Environment]::SetEnvironmentVariable('NO_COLOR', $null, 'Process')
+    if (-not $env:TERM -or $env:TERM -eq 'dumb') { $env:TERM = 'xterm-256color' }
+    if (-not $env:COLORTERM) { $env:COLORTERM = 'truecolor' }
+}
+
 if ($env:PROXY_DESK_AGENT_WINDOW -match '^[0-9a-f]{32}$') {
     # Keep the initial title long enough for the workbench to identify this exact window.
     $windowMarker = "ProxyDesk-Agent-$($env:PROXY_DESK_AGENT_WINDOW)"

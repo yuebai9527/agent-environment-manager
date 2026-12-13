@@ -635,6 +635,10 @@ class Manager:
         operation = payload.get("operation")
         if operation == "delete":
             return self.delete_agent_script(payload)
+        if operation == "minimize-windows":
+            if not self.agent_windows.desktop:
+                raise ManagerError("agent_window_operation_failed")
+            return self.agent_windows.minimize_all()
         if operation == "rename-window":
             identifier, alias = payload.get("id"), payload.get("alias")
             if not isinstance(identifier, str):

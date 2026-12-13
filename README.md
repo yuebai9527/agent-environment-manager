@@ -13,6 +13,22 @@
 
 升级前先备份旧目录。关闭旧工作台，将新版本源码覆盖到旧目录后重新启动。保留 `chain-new.json`、`chain-new.xray-path`、本地记录、备份和生成脚本目录。回退时恢复上一个版本的程序文件。
 
+## 界面截图
+
+示例使用文档专用 IP、演示目录和占位会话 ID。
+
+**SOCKS 节点**页显示本地端口、连接测试结果、关联环境和启动脚本。
+
+[![SOCKS 节点列表，包含出口和端口的检测结果](help/screenshots/readme-nodes.png)](help/screenshots/readme-nodes.png)
+
+**Agent 环境**页集中管理配置目录，并可为同一环境生成多个节点的 BAT。
+
+[![Agent 环境列表，显示目录和已生成的脚本](help/screenshots/readme-environments.png)](help/screenshots/readme-environments.png)
+
+**Windows Terminal 浮窗**区分前台、后台和已关闭的记录，并展示窗口别名、工作目录和启动参数。
+
+[![Windows Terminal 浮窗，包含前台、后台和已关闭的记录](help/screenshots/readme-terminal-windows.png)](help/screenshots/readme-terminal-windows.png)
+
 ## 节点与入口
 
 - **SOCKS 节点**：查看、修改、删除现有上游节点。支持手动填写 IP 或域名，也可以在快速导入中粘贴 `HOST:PORT:USER:PWD`，例如 `socks.example.com:1080:user:password`。代理密码使用关闭自动填充的普通文本框。
@@ -155,6 +171,8 @@ Agent BAT 按需生成到项目下的 `startWtByProxyBat` 目录，并通过父�
 ## 窗口管理与隐私
 
 悬停 BAT 文件名或点击窗口数量，即可查看已打开的终端。点击记录唤起对应窗口，铅笔用于设置别名。拖动左侧手柄可按 BAT 单独调整顺序，键盘可聚焦手柄后按上下方向键。
+
+左侧菜单的 **最小化所有终端** 会把工作台管理的 WT 窗口收起到任务栏，会话继续运行。
 
 浮窗的加号会用同一个 BAT 新开终端。窗口行右侧的关闭按钮需要确认。关闭后的记录保留标题、别名和最后记录的 PowerShell 目录。使用记录右侧的「打开」按钮重新打开。垃圾桶只删除工作台记录，已运行的 WT 窗口和 Agent 会话文件会保留。
 

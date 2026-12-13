@@ -855,6 +855,31 @@ class ManagerTests(unittest.TestCase):
             self.assertIn({"claude": "Claude Code", "codex": "Codex", "gemini": "Gemini CLI"}[agent], output)
             self.assertTrue(Path(profile).is_dir())
 
+    def test_proxy_launcher_restores_color_only_in_interactive_windows_terminal(self):
+        probe = self.root / "terminal-color-probe.ps1"
+        probe.write_text(
+            "& (Join-Path $PSScriptRoot 'use-proxy-new.ps1') -ProxyHost 127.0.0.1 -SocksPort 1 -HttpPort 1 "
+            "-ExpectedExitIp 'invalid-test-ip' -StartScript ''\n"
+            "@{noColor=$env:NO_COLOR; term=$env:TERM; colorTerm=$env:COLORTERM; "
+            "redirected=[Console]::IsOutputRedirected} | ConvertTo-Json -Compress | "
+            "Set-Content -Encoding UTF8 -LiteralPath (Join-Path $PSScriptRoot 'terminal-color.json')\n",
+            encoding="utf-8-sig",
+        )
+        env = dict(os.environ, WT_SESSION=str(uuid.uuid4()), NO_COLOR="1", TERM="dumb")
+        env.pop("COLORTERM", None)
+        env.pop("PROXY_DESK_AGENT_WINDOW", None)
+        command = ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(probe)]
+        result = self.root / "terminal-color.json"
+        startup = subprocess.STARTUPINFO(dwFlags=subprocess.STARTF_USESHOWWINDOW, wShowWindow=subprocess.SW_HIDE)
+        subprocess.run(command, env=env, timeout=10, check=True, startupinfo=startup,
+                       creationflags=subprocess.CREATE_NEW_CONSOLE)
+        self.assertEqual(json.loads(result.read_text("utf-8-sig")),
+                         {"noColor": None, "term": "xterm-256color", "colorTerm": "truecolor", "redirected": False})
+        result.unlink()
+        subprocess.run(command, env=env, timeout=10, check=True, capture_output=True, creationflags=pm.NO_WINDOW)
+        self.assertEqual(json.loads(result.read_text("utf-8-sig")),
+                         {"noColor": "1", "term": "dumb", "colorTerm": None, "redirected": True})
+
     def test_existing_import_and_preserve_extra_fields(self):
         model = self.manager.model()
         self.assertEqual(len(model["nodes"]), 3)
@@ -1383,6 +1408,34 @@ class ManagerTests(unittest.TestCase):
             env = launch.call_args.kwargs["env"]
             self.assertEqual(json.loads(env["PROXY_DESK_AGENT_WINDOW_RESTORE"]), {"cwd": str(self.root)})
             tracker.cancel(identifier)
+
+    def test_minimize_all_only_targets_open_owned_windows(self):
+        tracker = self.manager.agent_windows
+        rows = {hwnd: uuid.uuid4().hex for hwnd in range(1, 7)}
+        for hwnd, identifier in rows.items():
+            tracker.managed[identifier] = {"hwnd": hwnd, "closed": hwnd == 4}
+        iconic = {3}
+
+        def minimize(hwnd):
+            if hwnd == 6:
+                return False
+            iconic.add(hwnd)
+            return True
+
+        with patch.object(tracker, "desktop") as desktop:
+            desktop.owns.side_effect = lambda hwnd, identifier: hwnd != 5 and rows.get(hwnd) == identifier
+            desktop.is_iconic.side_effect = iconic.__contains__
+            desktop.request_minimize.side_effect = minimize
+            self.assertEqual(self.manager.manage_agent_script({"operation": "minimize-windows"}),
+                             {"minimized": 2, "failed": 1})
+            self.assertEqual([call.args[0] for call in desktop.request_minimize.call_args_list], [1, 2, 6])
+            desktop.request_close.assert_not_called()
+            desktop.request_minimize.reset_mock()
+            del tracker.managed[rows[6]]
+            self.assertEqual(self.manager.manage_agent_script({"operation": "minimize-windows"}),
+                             {"minimized": 0, "failed": 0})
+            desktop.request_minimize.assert_not_called()
+            self.assertFalse(tracker.managed[rows[1]]["closed"])
 
     def test_window_argument_parsing_migration_and_forgetting_live_record(self):
         self.assertEqual(pm.parse_launch_arguments(r'--cd "D:\Project with spaces" ""'), ["--cd", r"D:\Project with spaces", ""])

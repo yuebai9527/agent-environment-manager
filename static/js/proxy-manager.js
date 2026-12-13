@@ -42,6 +42,7 @@ const ICONS = {
   chart: '<path d="M2 12h4l3-6 4 12 3-6h6"/>',
   clock: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
   terminal: '<rect x="3" y="5" width="18" height="14" rx="2"/><path d="m7 9 3 3-3 3m6 0h4"/>',
+  minimize: '<rect x="3" y="5" width="18" height="14" rx="2"/><path d="M8 14h8"/>',
   plug: '<path d="M8 3v5m8-5v5M6 8h12v4a6 6 0 0 1-12 0zm6 10v3"/>',
   globe: '<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c4 4 4 14 0 18m0-18c-4 4-4 14 0 18"/>',
   block: '<circle cx="12" cy="12" r="9"/><path d="m6 6 12 12"/>',
@@ -380,7 +381,8 @@ function initScriptWindows() {
       panel.editing = null;
       editor.classList.add("hidden");
     }
-    list.innerHTML = rows.length ? rows.map(row => {
+    const view = document.createElement("template");
+    view.innerHTML = rows.length ? rows.map(row => {
       const id = escapeHtml(row.id);
       const status = t(row.closed ? "windowClosed" : row.foreground ? "windowForeground" : "windowBackground");
       const statusClass = row.closed ? " is-closed" :
@@ -393,11 +395,9 @@ function initScriptWindows() {
         ? [t("windowAgentDirectory"), row.agentCwd, ...(row.cwd ? [t("windowShellDirectory"), row.cwd] : [])].join("\n")
         : directory;
       const contents = `
-          <span class="script-window-description">
-            <span class="script-window-label"><strong>${escapeHtml(row.title)}</strong>${row.alias ? ` <small class="script-window-alias">${escapeHtml(row.alias)}</small>` : ""}</span>
-            ${directory ? `<small class="script-window-directory"${tooltipAttributes(directoryHint)}>${escapeHtml(directory)}</small>` : ""}
-            ${row.arguments ? `<code class="script-window-arguments"${tooltipAttributes(row.arguments)}>${escapeHtml(row.arguments)}</code>` : ""}
-          </span>`;
+          <span class="script-window-label"><strong${tooltipAttributes(row.title)}>${escapeHtml(row.title)}</strong>${row.alias ? ` <small class="script-window-alias">${escapeHtml(row.alias)}</small>` : ""}</span>
+          ${directory ? `<small class="script-window-directory"${tooltipAttributes(directoryHint)}>${escapeHtml(directory)}</small>` : ""}
+          ${row.arguments ? `<code class="script-window-arguments"${tooltipAttributes(row.arguments)}>${escapeHtml(row.arguments)}</code>` : ""}`;
       const open = `<button type="button" class="icon-button script-window-open" data-open-window="${id}" aria-label="${escapeHtml(t("openAgentWindowNamed", {name}))}"${tooltipAttributes(t("openAgentWindow"))}>${icon("power")}</button>`;
       const terminate = `<button type="button" class="icon-button script-window-terminate" data-terminate-window="${id}" aria-label="${escapeHtml(t("closeAgentWindowNamed", {name}))}"${tooltipAttributes(t("closeAgentWindow"))}>${icon("powerOff")}</button>`;
       return `<div class="script-window-row${statusClass}" data-window-record-id="${id}">
@@ -405,19 +405,38 @@ function initScriptWindows() {
         ${row.closed
           ? `<div class="script-window-info">${contents}</div>`
           : `<button type="button" class="script-window-focus" data-window-id="${id}"${row.lastActive ? ' aria-current="true"' : ""}>${contents}</button>`}
-        <div class="script-window-actions">
-          <span class="script-window-status">${escapeHtml(status)}</span>
-          <div class="script-window-buttons">
-            ${row.closed ? open : state.agentWindowRecovery ? terminate : ""}
-            ${state.agentWindowAliases ? `<button type="button" class="icon-button script-window-rename" data-rename-window="${id}" aria-label="${escapeHtml(t("renameAgentWindow", {name}))}"${tooltipAttributes(t("renameAgentWindow", {name}))}>${icon("edit")}</button>` : ""}
-            ${argsEditable ? `<button type="button" class="icon-button script-window-rename${row.arguments ? " has-arguments" : ""}" data-edit-window-args="${id}" aria-label="${escapeHtml(t("editAgentWindowArguments"))}"${tooltipAttributes(t("editAgentWindowArguments"))}>${icon("terminal")}</button>` : ""}
-            ${state.agentWindowArguments ? `<button type="button" class="icon-button script-window-terminate" data-forget-window="${id}" aria-label="${escapeHtml(t("forgetAgentWindow"))}"${tooltipAttributes(t("forgetAgentWindow"))}>${icon("trash")}</button>` : ""}
-          </div>
+        <span class="script-window-status">${escapeHtml(status)}</span>
+        <div class="script-window-buttons">
+          ${row.closed ? open : state.agentWindowRecovery ? terminate : ""}
+          ${state.agentWindowAliases ? `<button type="button" class="icon-button script-window-rename" data-rename-window="${id}" aria-label="${escapeHtml(t("renameAgentWindow", {name}))}"${tooltipAttributes(t("renameAgentWindow", {name}))}>${icon("edit")}</button>` : ""}
+          ${argsEditable ? `<button type="button" class="icon-button script-window-rename${row.arguments ? " has-arguments" : ""}" data-edit-window-args="${id}" aria-label="${escapeHtml(t("editAgentWindowArguments"))}"${tooltipAttributes(t("editAgentWindowArguments"))}>${icon("terminal")}</button>` : ""}
+          ${state.agentWindowArguments ? `<button type="button" class="icon-button script-window-terminate" data-forget-window="${id}" aria-label="${escapeHtml(t("forgetAgentWindow"))}"${tooltipAttributes(t("forgetAgentWindow"))}>${icon("trash")}</button>` : ""}
         </div>
       </div>`;
     }).join("") : `<p class="script-window-empty">${escapeHtml(t("noOpenScriptWindows"))}</p>`;
+
+    // Keep each row attached so live title updates cannot restart or cancel its state animation.
+    const previous = new Map($$("[data-window-record-id]", list).map(row => [row.dataset.windowRecordId, row]));
+    const nextRows = Array.from(view.content.children, next => {
+      const current = previous.get(next.dataset.windowRecordId);
+      if (!current) return next;
+      if (current.className !== next.className) {
+        const gainedForeground = next.classList.contains("is-foreground") && !current.classList.contains("is-foreground");
+        current.toggleAttribute("data-foreground-pulse", gainedForeground && !matchMedia("(prefers-reduced-motion: reduce)").matches);
+        current.className = next.className;
+      }
+      if (current.innerHTML !== next.innerHTML) current.replaceChildren(...next.childNodes);
+      return current;
+    });
+    const retained = new Set(nextRows);
+    for (const row of Array.from(list.children)) {
+      if (!retained.has(row)) row.remove();
+    }
+    nextRows.forEach((row, index) => {
+      if (list.children[index] !== row) list.insertBefore(row, list.children[index] || null);
+    });
     list.scrollTop = scroll;
-    if (focused) {
+    if (focused && document.activeElement !== focused) {
       const replacement = $$("button", list).find(button => Object.entries(focused.dataset)
         .some(([key, value]) => button.dataset[key] === value));
       (replacement || panel.closeButton).focus({preventScroll: true});
@@ -468,6 +487,9 @@ function initScriptWindows() {
 
     element.addEventListener("pointerdown", () => raise(panel));
     element.addEventListener("focusin", () => raise(panel));
+    list.addEventListener("animationend", event => {
+      if (event.animationName === "script-window-foreground-pulse") event.target.removeAttribute("data-foreground-pulse");
+    });
     element.addEventListener("keydown", event => {
       if (event.key !== "Escape") return;
       event.preventDefault();
@@ -976,6 +998,7 @@ async function localize() {
   });
   $$("[data-placeholder]").forEach(el => { el.placeholder = t(el.dataset.placeholder); });
   $("#search").setAttribute("aria-label", t("search"));
+  $("#minimize-terminals").dataset.tooltip = t("minimizeTerminalsPurpose");
   $("#terminal-policy").dataset.tooltip = t("terminalPolicyPurpose");
   renderTerminalPolicy();
   $("#language").value = language;
@@ -991,6 +1014,8 @@ async function refresh({includeBrowser = true} = {}) {
 
 function render() {
   if (!state) return;
+  const minimizeTerminals = $("#minimize-terminals");
+  minimizeTerminals.disabled = !state.agentWindows || minimizeTerminals.getAttribute("aria-busy") === "true";
   renderScriptAppButtons();
   const status = state.status;
   const statusLabel = status.error ? "statusUnknown" : !status.running ? "stopped" : status.pending ? "pending" : status.ready ? "running" : "notReady";
@@ -2651,6 +2676,20 @@ async function initialize() {
   }));
   $("#terminal-policy").addEventListener("click", () => {
     openTerminalPolicyRepair().catch(error => toast(errorText(error), true));
+  });
+  $("#minimize-terminals").addEventListener("click", async event => {
+    const control = event.currentTarget;
+    control.disabled = true;
+    control.setAttribute("aria-busy", "true");
+    try {
+      const result = await request("agent-script", {operation: "minimize-windows"});
+      const message = result.failed ? "minimizeTerminalsFailed" : result.minimized ? "terminalsMinimized" : "noTerminalsToMinimize";
+      toast(t(message, result), result.failed > 0);
+    } catch (error) { toast(errorText(error), true); }
+    finally {
+      control.removeAttribute("aria-busy");
+      control.disabled = !state?.agentWindows;
+    }
   });
   $$("[data-browser-action]").forEach(button => button.addEventListener("click", () => {
     handleBrowserAction(button.dataset.browserAction).catch(error => toast(errorText(error), true));

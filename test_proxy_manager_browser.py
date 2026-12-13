@@ -250,12 +250,34 @@ def main():
             window.qaUpstreamCalls.slice(0, 2).every(call => call.applicationPath === {json.dumps(app_path)})""")
         page.evaluate("refreshTerminalPolicy()")
         page.wait("document.querySelector('#terminal-policy').classList.contains('policy-warning')")
-        assert page.evaluate("window.qaPolicyRepairs === 0 && document.querySelectorAll('.folder-shortcuts button').length === 1")
+        assert page.evaluate("window.qaPolicyRepairs === 0 && document.querySelector('.folder-shortcuts #terminal-policy') !== null")
         page.click("#terminal-policy")
         page.wait("document.querySelector('#action-dialog').open && !document.querySelector('#action-confirm').classList.contains('hidden')")
         assert page.evaluate("window.qaPolicyRepairs === 0")
         page.click("#action-confirm")
         page.wait("window.qaPolicyRepairs === 1 && !document.querySelector('#action-dialog').open && !document.querySelector('#terminal-policy').classList.contains('policy-warning')")
+        page.wait("!!document.querySelector('.folder-shortcuts #minimize-terminals:not(:disabled) svg')")
+        page.click("#minimize-terminals")
+        page.wait("!document.querySelector('#toast').classList.contains('hidden') && document.querySelector('#toast').textContent === t('noTerminalsToMinimize')")
+        page.evaluate("""(() => {
+          const original = window.fetch;
+          window.fetch = (url, options) => {
+            if (url !== '/api/agent-script' || JSON.parse(options.body).operation !== 'minimize-windows')
+              return original(url, options);
+            return new Promise(resolve => { window.qaFinishMinimize = () => {
+              window.fetch = original;
+              resolve(new Response(JSON.stringify({minimized: 2, failed: 0})));
+            }; });
+          };
+        })()""")
+        page.click('[data-tab="agentEnvironments"]')
+        page.click("#minimize-terminals")
+        page.wait("window.qaFinishMinimize && document.querySelector('#minimize-terminals:disabled[aria-busy=true]') !== null")
+        assert page.evaluate("tab === 'agentEnvironments' && !document.querySelector('#loading').open")
+        page.evaluate("qaFinishMinimize()")
+        page.wait("!document.querySelector('#minimize-terminals').disabled && document.querySelector('#toast').textContent === t('terminalsMinimized', {minimized: 2})")
+        page.click('[data-tab="nodes"]')
+        print("PASS sidebar terminal minimization on multiple pages, empty and successful results, and nonblocking feedback")
         page.wait("document.querySelector('.brand-mark').naturalWidth > 0")
         assert page.evaluate("fetch('/static/img/ai-environment-manager.ico').then(response => response.ok && response.headers.get('Content-Type').startsWith('image/x-icon'))")
         assert page.evaluate("""document.querySelectorAll('#upstream-card-result .upstream-probe-item').length === 2 &&
@@ -1201,11 +1223,39 @@ def main():
         }})()""")
         assert page.evaluate("document.activeElement.closest('.script-launch').querySelector('.script-window-count:not([hidden])').textContent === '2'")
         assert page.evaluate("[...document.querySelectorAll('.script-window-label')].map(title => title.textContent).join(',') === 'Second terminal,First terminal'")
-        page.evaluate("Object.assign(qaScriptWindows[1], {lastActive:true, foreground:true}); qaPushScriptWindows()")
+        page.call("Emulation.setEmulatedMedia", {"features": [{"name": "prefers-reduced-motion", "value": "no-preference"}]})
+        assert page.evaluate("""(() => {
+          const row = document.querySelector('[data-window-record-id=earliest]');
+          Object.assign(qaScriptWindows[1], {lastActive:true, foreground:true});
+          qaPushScriptWindows();
+          const sweep = () => row.getAnimations().find(animation => animation.animationName === 'script-window-foreground-sweep');
+          const animation = sweep();
+          const originalTitle = qaScriptWindows[1].title;
+          qaScriptWindows[1].title = 'Live title update';
+          qaPushScriptWindows();
+          qaScriptWindows[1].title = originalTitle;
+          qaPushScriptWindows();
+          return animation?.effect.getTiming().iterations === Infinity && sweep() === animation &&
+            row.hasAttribute('data-foreground-pulse') && row === document.querySelector('[data-window-record-id=earliest]');
+        })()""")
         assert page.evaluate("document.querySelector('.script-window-row.is-active [aria-current=true]').dataset.windowId === 'earliest'")
-        foreground_color = page.evaluate("getComputedStyle(document.querySelector('.is-foreground .script-window-status')).backgroundColor")
         page.evaluate("qaScriptWindows[1].foreground = false; qaPushScriptWindows()")
-        assert page.evaluate("getComputedStyle(document.querySelector('.is-recent .script-window-status')).backgroundColor") != foreground_color
+        assert page.evaluate("""(() => {
+          const label = document.querySelector('.is-recent .script-window-status');
+          const style = getComputedStyle(label);
+          return label.textContent === t('windowBackground') && style.backgroundColor === 'rgba(0, 0, 0, 0)' &&
+            style.borderTopColor === style.color;
+        })()""")
+        assert page.evaluate("getComputedStyle(document.querySelector('.script-window-row.is-recent')).animationName === 'none'")
+        page.call("Emulation.setEmulatedMedia", {"features": [{"name": "prefers-reduced-motion", "value": "reduce"}]})
+        page.evaluate("qaScriptWindows[1].foreground = true; qaPushScriptWindows()")
+        assert page.evaluate("""(() => {
+          const style = getComputedStyle(document.querySelector('.script-window-row.is-foreground'));
+          return style.animationName === 'none' && style.backgroundImage === 'none' && style.transitionProperty === 'none' &&
+            !document.querySelector('[data-foreground-pulse]');
+        })()""")
+        page.evaluate("qaScriptWindows[1].foreground = false; qaPushScriptWindows()")
+        page.call("Emulation.setEmulatedMedia", {"features": []})
         page.evaluate("qaScriptWindows[1].lastActive = false; qaScriptWindows[0].lastActive = true; qaPushScriptWindows()")
         assert page.evaluate("document.querySelectorAll('.script-window-row.is-active').length === 1 && document.querySelector('.is-recent .script-window-status').textContent === t('windowBackground')")
         assert page.evaluate(f"document.querySelector('.script-windows-heading').textContent === {json.dumps(Path(path).name)}")
@@ -1294,9 +1344,11 @@ def main():
         assert page.evaluate("""(() => {
           const title = document.querySelector('[data-window-id=recent] strong');
           const alias = document.querySelector('[data-window-id=recent] .script-window-alias');
+          const aliasStyle = getComputedStyle(alias);
           return title.textContent === 'Second terminal' && alias.textContent === 'Work session' &&
             alias.getBoundingClientRect().left >= title.getBoundingClientRect().right &&
-            Number(getComputedStyle(title).fontWeight) > Number(getComputedStyle(alias).fontWeight);
+            Number(getComputedStyle(title).fontWeight) > Number(aliasStyle.fontWeight) &&
+            aliasStyle.backgroundColor === 'rgba(0, 0, 0, 0)' && aliasStyle.boxShadow.includes(aliasStyle.color);
         })()""")
         page.evaluate("qaScriptWindows[0].title = 'Title changed'; qaScriptWindows.splice(1, 1); qaPushScriptWindows()")
         assert page.evaluate("document.querySelector('[data-window-id=recent] strong').textContent === 'Title changed' && document.querySelector('[data-window-id=recent] .script-window-alias').textContent === 'Work session' && !document.querySelector('[data-window-id=earliest]')")
@@ -1330,12 +1382,13 @@ def main():
         assert page.evaluate("document.querySelector('.script-window-count.has-history:not([hidden])').textContent === '0'")
         assert page.evaluate("document.querySelector('.is-closed .script-window-directory').textContent === 'C:/Demo'")
         page.evaluate("qaScriptWindows[0].agentCwd = 'C:/Demo/Project'; qaPushScriptWindows()")
-        assert page.evaluate("""(() => {
+        page.wait("""(() => {
           const row = document.querySelector('.is-closed');
           const directory = row.querySelector('.script-window-directory');
           const style = getComputedStyle(row);
           return directory.textContent === 'C:/Demo/Project' && directory.dataset.tooltip.includes('C:/Demo') &&
-            style.borderTopColor !== style.borderBottomColor && style.boxShadow.includes('inset');
+            style.borderTopColor !== style.borderBottomColor && style.boxShadow.includes('inset') &&
+            getComputedStyle(row.querySelector('.script-window-status')).backgroundColor !== 'rgb(255, 255, 255)';
         })()""")
         page.click(".is-closed .script-window-info")
         assert page.evaluate("window.qaWindowOperation === 'close-window' && !document.querySelector('.is-closed [data-window-id]')")
@@ -1368,8 +1421,11 @@ def main():
           const args = row.querySelector('.script-window-arguments');
           const status = row.querySelector('.script-window-status');
           const open = row.querySelector('[data-open-window]');
+          const buttons = row.querySelector('.script-window-buttons').getBoundingClientRect();
+          const argsBox = args.getBoundingClientRect();
           return !row.querySelector('time') && title.getBoundingClientRect().top < dir.getBoundingClientRect().top &&
-            dir.getBoundingClientRect().top < args.getBoundingClientRect().top &&
+            dir.getBoundingClientRect().right <= buttons.left && argsBox.top >= buttons.bottom &&
+            argsBox.right >= buttons.right - 1 && argsBox.right <= row.getBoundingClientRect().right &&
             args.textContent === qaSavedArguments && status.textContent === t('windowClosed') &&
             status.getBoundingClientRect().bottom <= open.getBoundingClientRect().top;
         })()""")
