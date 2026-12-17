@@ -1,3 +1,9 @@
+@font-face {
+  font-family: "Workbench Emoji";
+  src: url("/static/fonts/noto-emoji-18.ttf") format("truetype");
+  font-display: swap;
+}
+
 :root {
   font-family: "Segoe UI", "Microsoft YaHei", sans-serif;
   color: #16263a;
@@ -134,6 +140,7 @@ h2 { margin-bottom: 0; font-size: 1.16rem; line-height: 1.35; font-weight: 680; 
 .warn { color: var(--warn); }
 .notice { margin-bottom: 14px; padding: 10px 14px; border: 1px solid #e6cc98; border-radius: 8px; color: var(--warn); background: #fff7e5; font-size: .84rem; }
 .pending-notice { position: sticky; top: 8px; z-index: 5; display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px 12px; padding-block: 7px; box-shadow: var(--shadow); }
+#workbench-connection:not(.hidden) + #pending { position: relative; top: auto; }
 .pending-notice span { min-width: 0; }
 .pending-notice button { padding: 5px 9px; white-space: nowrap; }
 
@@ -383,6 +390,31 @@ button.node-number:active { cursor: grabbing; }
   margin-inline: auto;
 }
 .script-windows-popup.is-bottom .script-windows-list { max-height: min(330px, 48vh); }
+.script-windows-popup.is-resized { display: flex; flex-direction: column; }
+.script-windows-popup.is-resized > * { flex-shrink: 0; }
+.script-windows-popup.is-resized .script-windows-list { flex: 1 1 auto; min-height: 0; max-height: none; align-content: start; }
+.script-window-search { width: 100%; margin-bottom: 8px; }
+.script-window-resize {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  color: #496384;
+  background: transparent;
+  cursor: nwse-resize;
+  touch-action: none;
+}
+.script-window-resize::after {
+  content: "";
+  width: 10px;
+  height: 10px;
+  background: linear-gradient(135deg, transparent 47%, currentColor 48% 56%, transparent 57% 72%, currentColor 73% 81%, transparent 82%);
+}
+.script-window-resize:hover { background-color: #d6e4f8; }
+.script-windows-popup:has(.script-window-resize) .script-window-path { padding-right: 16px; }
+@media (max-width: 760px) { .script-window-resize { display: none; } }
 .script-windows-header { display: flex; align-items: center; gap: 9px; margin-bottom: 11px; cursor: grab; user-select: none; touch-action: none; }
 .script-windows-header:active { cursor: grabbing; }
 .script-windows-header .icon-button { flex: none; width: 30px; height: 30px; }
@@ -437,11 +469,22 @@ button.node-number:active { cursor: grabbing; }
   background-repeat: no-repeat;
   animation: script-window-foreground-sweep 2.8s linear infinite;
 }
+.script-window-row.is-composing {
+  --window-background: #a7c6ef;
+  --window-border: #24579c;
+  --window-line: #24579c;
+  --window-inset: #163e7926;
+  background-image: none;
+  animation: none;
+}
+.script-window-row.is-composing::after { content: none; }
+.script-window-row.is-composing strong { color: #142f58; }
+.script-window-row.is-keyboard-choice { outline: 2px solid #24579c; outline-offset: -2px; }
 @keyframes script-window-foreground-sweep {
   from { background-position: 100% 0; }
   to { background-position: 0% 0; }
 }
-.script-window-row.is-foreground[data-foreground-pulse]::after {
+.script-window-row.is-foreground:not(.is-composing)[data-foreground-pulse]::after {
   position: absolute;
   inset: 0;
   border-radius: inherit;
@@ -454,6 +497,8 @@ button.node-number:active { cursor: grabbing; }
   to { box-shadow: inset 0 0 0 2px #4c89eb00; background-color: #81b5ff00; }
 }
 .script-window-buttons { grid-area: 2 / 3; justify-self: end; display: flex; align-items: center; gap: 2px; }
+.script-window-state-labels { grid-area: 1 / 3; z-index: 1; display: flex; justify-content: flex-end; gap: 4px; align-items: center; }
+.script-window-reply { padding: 1px 6px; border: 1px solid #448779; border-radius: 5px; background: #d9f4e9; color: #0d664f; font-size: .75rem; font-weight: 700; white-space: nowrap; }
 .script-window-status {
   grid-area: 1 / 3;
   justify-self: end;
@@ -474,6 +519,7 @@ button.node-number:active { cursor: grabbing; }
 .script-window-status::before { width: 6px; height: 6px; border: 1px solid currentColor; border-radius: 50%; content: ""; }
 .is-foreground .script-window-status { color: white; background: #1b4eb4; border-color: #1b4eb4; }
 .is-foreground .script-window-status::before { background-color: currentColor; }
+.is-composing .script-window-status { color: white; background: #24579c; border-color: #24579c; font-weight: 700; }
 .is-closed .script-window-status { color: #3d4d62; background: #d1dae6; border-color: #a9b7c8; }
 .is-closed .script-window-status::before { height: 2px; border: 0; border-radius: 1px; background-color: currentColor; }
 .script-window-focus, .script-window-info {
@@ -496,11 +542,40 @@ button.node-number:active { cursor: grabbing; }
 .script-window-open { flex: none; width: 26px; height: 26px; padding: 0; background: #d3e3fc; color: #18489e; }
 .script-window-open:hover { background: #bed6fb; }
 .script-window-directory, .script-window-arguments { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: .75rem; }
-.script-window-directory { grid-area: 2 / 1; margin-inline-end: 6px; color: var(--muted); }
+.script-window-directory {
+  display: flex;
+  grid-area: 2 / 1;
+  margin-inline-end: 6px;
+  color: #405774;
+  line-height: 1.4;
+}
+.has-directory-button .script-window-directory { margin-inline-start: 24px; }
+.script-window-directory :is(span, strong) { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.script-window-directory strong { flex-shrink: 0; max-width: 70%; color: inherit; font-weight: 600; }
+.script-window-directory-button {
+  position: relative;
+  z-index: 2;
+  grid-area: 2 / 2;
+  justify-self: start;
+  width: 20px;
+  height: 20px;
+  padding: 2px;
+  border-radius: 4px;
+  color: #24579c;
+  background: #edf4ff;
+}
+.script-window-directory-button .icon { width: 14px; height: 14px; }
+.script-window-directory-button:hover { background: #cde2ff; filter: none; }
 .script-window-arguments { grid-area: 3 / 1 / 4 / -1; padding-block: 1px 2px; color: #244f82; }
 .script-window-rename:hover { background: #fff; filter: none; }
 .script-window-label { grid-area: 1 / 1; display: flex; align-items: baseline; gap: 7px; min-width: 0; margin-inline-end: 6px; overflow-wrap: anywhere; }
 .script-window-label strong { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 750; }
+.script-window-draft { flex: none; align-self: center; width: 8px; height: 8px; border-radius: 50%; background: #9a510b; box-shadow: 0 0 0 1px #fff9eb; }
+.script-window-rail { grid-area: 1 / 1 / -1; align-self: stretch; display: flex; flex-direction: column; align-items: center; width: 32px; margin-inline-end: 4px; }
+.script-window-rail:not(:has(.script-window-emoji)) { justify-content: center; }
+.script-window-emoji { display: grid; place-items: center; width: 32px; min-height: 29px; font-size: 1.45rem; line-height: 1; }
+.script-window-icon-image, .script-window-image-preview { width: 1.45rem; height: 1.45rem; display: block; object-fit: contain; }
+.script-window-rail .script-window-grip { margin: 0; }
 .script-window-alias {
   flex: none;
   max-width: min(45%, 11rem);
@@ -527,6 +602,40 @@ button.node-number:active { cursor: grabbing; }
 .script-window-path { display: block; margin-top: 8px; padding: 6px 4px 0; border-top: 1px solid #b1bfd0; color: #384d66; font-size: .72rem; overflow-wrap: anywhere; }
 .script-window-editor { padding: 8px 4px 0; }
 .script-window-editor input { min-height: 32px; padding: 4px 7px; }
+.script-window-emoji-editor { display: flex; align-items: end; gap: 8px 12px; flex-wrap: wrap; margin-block: 5px 8px; }
+.script-window-emoji-editor label { width: 9rem; max-width: 100%; }
+.script-window-emoji-editor label > .script-window-emoji-caption { display: flex; justify-content: space-between; }
+.script-window-emoji-draft { color: var(--warn); font-size: .72rem; white-space: nowrap; }
+.script-window-emoji-presets { display: flex; flex-wrap: wrap; gap: 4px; }
+.script-window-image-tools { display: flex; align-items: center; gap: 5px; }
+.script-window-emoji-presets button { min-width: 30px; min-height: 30px; padding: 2px 6px; }
+.script-window-emoji-picker { flex: 1 0 100%; min-width: 0; padding: 7px; background: #f4f8ff; border: 1px solid #c6d7ef; border-radius: 8px; }
+.script-window-emoji-filters { display: grid; grid-template-columns: minmax(0, 1fr) minmax(95px, 38%); gap: 5px; margin-bottom: 5px; }
+.script-window-emoji-filters select { min-width: 0; padding: 3px; }
+.script-window-emoji-grid { display: grid; grid-template-columns: repeat(var(--emoji-columns, 8), minmax(0, 1fr)); grid-auto-rows: 32px; gap: 2px; }
+.script-window-emoji-grid > button { min-height: 0; padding: 1px; font-size: 1.2rem; }
+.script-window-emoji, [data-emoji-value], .script-window-emoji-editor input {
+  font-family: "Workbench Emoji", "Segoe UI Emoji", "Segoe UI", "Microsoft YaHei", sans-serif;
+}
+.script-window-emoji-editor button[aria-pressed="true"] { border-color: #477bd4; background: #dceaff; box-shadow: inset 0 0 0 1px #477bd4; }
+.script-window-emoji-pages { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-top: 5px; }
+.script-window-emoji-pages > span { font-size: .75rem; color: var(--muted); }
+.script-windows-popup.is-choosing-emoji { height: auto !important; width: min(1180px, calc(100vw - 16px)) !important; max-width: none; }
+.script-windows-popup.is-choosing-emoji .script-window-resize { display: none; }
+.script-windows-popup.is-choosing-emoji .script-windows-list { max-height: min(200px, 25dvh); }
+@media (min-width: 860px) {
+  .script-windows-popup.is-choosing-emoji {
+    display: grid;
+    grid-template-columns: minmax(295px, 32%) minmax(0, 1fr);
+    column-gap: 16px;
+    align-items: start;
+  }
+  .script-windows-popup.is-choosing-emoji .script-windows-header { grid-area: 1 / 1 / 2 / -1; }
+  .script-windows-popup.is-choosing-emoji .script-window-search { grid-area: 2 / 1; }
+  .script-windows-popup.is-choosing-emoji .script-windows-list { grid-area: 3 / 1; max-height: min(560px, 63dvh); }
+  .script-windows-popup.is-choosing-emoji .script-window-path { grid-area: 4 / 1; }
+  .script-windows-popup.is-choosing-emoji .script-window-editor { grid-area: 2 / 2 / 5 / 3; padding-top: 0; min-width: 0; }
+}
 .script-window-editor-actions { display: flex; justify-content: flex-end; gap: 5px; }
 .script-window-editor-actions button { padding: 4px 8px; }
 .row-actions { display: flex; flex-wrap: wrap; gap: 4px; }
@@ -559,6 +668,7 @@ button.node-number:active { cursor: grabbing; }
 .script-launch { display: flex; align-items: center; gap: 4px; min-width: 0; }
 .script-record .script-link { min-width: 0; align-items: center; }
 .script-window-count {
+  position: relative;
   flex: 0 0 1.45rem;
   min-inline-size: max-content;
   min-height: 22px;
@@ -574,6 +684,7 @@ button.node-number:active { cursor: grabbing; }
 .script-window-count[hidden] { display: none; }
 .script-window-count.has-history { background: #edf1f7; color: #40536e; }
 .script-window-count[aria-pressed="true"] { background: var(--blue); color: white; }
+.script-window-count.has-unread::after { content: ""; position: absolute; top: -4px; right: -3px; width: 8px; height: 8px; border: 1px solid white; border-radius: 50%; background: #13856c; }
 .script-icon { position: relative; display: inline-flex; justify-content: center; align-items: center; flex: 0 0 17px; height: 18px; }
 .script-icon .environment-logo {
   position: absolute;

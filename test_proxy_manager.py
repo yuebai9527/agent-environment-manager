@@ -82,6 +82,55 @@ class ManagerTests(unittest.TestCase):
         payload.update(extra)
         return self.mutate("save-node", **payload)
 
+    def test_node_display_migration_merges_results_and_preserves_shared_order(self):
+        entry = self.manager.model()["entries"][0]["id"]
+        now = time.time_ns() // 1_000_000
+
+        def record(at, location):
+            return {"at": at, "configRevision": self.manager.config_fingerprint(),
+                    "result": {"SOCKS": {"ok": True, "ip": "192.0.2.1", "latencyMs": 12},
+                               "locations": {"192.0.2.1": {"location": location}}}}
+
+        revision = self.manager.revision()
+        chrome = self.manager.update_node_display({
+            "operation": "import", "order": ["out-2", "out-1", "unknown"],
+            "tests": {entry: record(now - 2000, "日本 东京"), "unknown": record(now, "未知")},
+        })["display"]
+        edge = self.manager.update_node_display({
+            "operation": "import", "order": ["out-1", "out-2"],
+            "tests": {entry: record(now, "韩国 首尔")},
+        })["display"]
+        self.assertEqual(edge["order"], ["out-2", "out-1"])
+        self.assertEqual(edge["orderVersion"], chrome["orderVersion"])
+        self.assertEqual(list(edge["tests"]), [entry])
+        self.assertEqual(edge["tests"][entry]["result"]["locations"]["192.0.2.1"]["location"], "韩国 首尔")
+        replay = self.manager.update_node_display({
+            "operation": "import", "tests": {entry: record(now - 2000, "日本 东京")},
+        })["display"]
+        self.assertEqual(replay, edge)
+        self.assertEqual(self.manager.revision(), revision)
+        self.assertEqual((self.root / pm.CONFIG).read_bytes(), self.initial)
+
+    def test_node_display_rejects_concurrent_sort_and_persists_server_test(self):
+        first = self.manager.update_node_display({
+            "operation": "order", "orderVersion": 0, "order": ["out-1", "out-3", "out-2"],
+        })["display"]
+        conflict = self.manager.update_node_display({
+            "operation": "order", "orderVersion": 0, "order": ["out-2", "out-3", "out-1"],
+        })
+        self.assertEqual(conflict, {"conflict": True, "display": first})
+        entry = self.manager.model()["entries"][0]["id"]
+        test = {"HTTP": {"ok": True, "ip": "198.51.100.2", "latencyMs": 54}}
+        with patch.object(self.manager, "test_entry", return_value=test):
+            result = self.manager.record_node_test({"id": entry, "revision": self.manager.revision()})
+        self.assertEqual(result["display"]["order"], first["order"])
+        self.assertEqual(result["display"]["tests"][entry]["result"], test)
+        reopened = pm.Manager(self.root, profile_base=self.root / pm.PROFILE_DIRECTORY)
+        try:
+            self.assertEqual(reopened.node_display(), result["display"])
+        finally:
+            reopened.agent_windows.close()
+
     def test_import_ipv4_ipv6_and_colon_password(self):
         self.assertEqual(pm.parse_node_line("192.0.2.1:1080:u:p:more")["password"], "p:more")
         self.assertEqual(pm.parse_node_line("[2001:db8::1]:1080:u:p")["host"], "2001:db8::1")
@@ -1330,18 +1379,160 @@ class ManagerTests(unittest.TestCase):
             desktop.title.return_value = "Original title"
             tracker.managed[identifier] = {"id": identifier, "file": "fixture.bat", "started": 1, "hwnd": 123}
             tracker.scan()
-            result = self.manager.manage_agent_script({"operation": "rename-window", "id": identifier, "alias": " Work "})
+            result = self.manager.manage_agent_script({"operation": "rename-window", "id": identifier,
+                                                       "alias": " Work ", "emoji": "\U0001f469\U0001f3fd\u200d\U0001f4bb"})
             self.assertEqual(result, {"alias": "Work"})
             reopened = pm.AgentWindows(registry, tracker.write, tracker.tab_titles, desktop=desktop)
             desktop.title.return_value = "Updated title"
             reopened.scan()
             self.assertEqual(reopened.snapshot[0]["alias"], "Work")
             self.assertEqual(reopened.snapshot[0]["title"], "Updated title")
+            self.assertEqual(reopened.snapshot[0]["emoji"], "\U0001f469\U0001f3fd\u200d\U0001f4bb")
+            self.assertEqual(self.manager.manage_agent_script({
+                "operation": "rename-window", "id": identifier, "alias": "Work", "emoji": "\U0001f1f0\U0001f1f7",
+            }), {"alias": "Work"})
+            self.assertEqual(tracker.snapshot[0]["alias"], "Work")
             self.manager.manage_agent_script({"operation": "rename-window", "id": identifier, "alias": ""})
             self.assertEqual(tracker.snapshot[0]["alias"], "")
+            self.assertEqual(tracker.snapshot[0]["emoji"], "\U0001f1f0\U0001f1f7")
+            with self.assertRaisesRegex(pm.ManagerError, "invalid_agent_window_emoji"):
+                self.manager.manage_agent_script({"operation": "rename-window", "id": identifier,
+                                                  "alias": "", "emoji": "\U0001f41b\U0001f41b"})
+            self.manager.manage_agent_script({"operation": "rename-window", "id": identifier, "alias": "", "emoji": ""})
+            self.assertEqual(tracker.snapshot[0]["emoji"], "")
             desktop.owns.return_value = False
             with self.assertRaisesRegex(pm.ManagerError, "agent_window_closed"):
                 self.manager.manage_agent_script({"operation": "rename-window", "id": identifier, "alias": "Closed"})
+
+    def test_window_composer_marks_only_its_target_until_dismissed(self):
+        from agent_windows import COMPOSER_SELECTED_PROPERTY, COMPOSER_TARGET_PROPERTY
+
+        tracker = self.manager.agent_windows
+        first, second = uuid.uuid4().hex, uuid.uuid4().hex
+        with patch.object(tracker, "desktop") as desktop:
+            desktop.owns.return_value = True
+            desktop.title.return_value = "Terminal"
+            tracker.managed[first] = {"id": first, "file": "one.bat", "hwnd": 100, "started": 1}
+            tracker.managed[second] = {"id": second, "file": "two.bat", "hwnd": 200, "started": 2}
+            properties = {(200, COMPOSER_SELECTED_PROPERTY): 300, (300, COMPOSER_TARGET_PROPERTY): 200}
+            desktop.get_property.side_effect = lambda hwnd, name: properties.get((hwnd, name))
+            desktop.active_window.return_value = 300
+            tracker.scan()
+            self.assertEqual([row["id"] for row in tracker.snapshot if row["composing"]], [second])
+            desktop.active_window.return_value = 200
+            tracker.scan()
+            self.assertTrue(tracker.snapshot[0]["composing"])
+            del properties[300, COMPOSER_TARGET_PROPERTY]
+            tracker.scan()
+            self.assertFalse(any(row["composing"] for row in tracker.snapshot))
+            self.assertTrue(tracker.snapshot[0]["foreground"])
+
+    def test_window_draft_flag_is_live_only_and_clears_after_send(self):
+        tracker = self.manager.agent_windows
+        identifier = uuid.uuid4().hex
+        tracker.managed[identifier] = {"id": identifier, "file": "fixture.bat", "hwnd": 0,
+                                       "closed": True, "started": 1}
+        with patch.object(tracker, "desktop"):
+            tracker.scan()
+            self.assertFalse(tracker.snapshot[0]["draft"])
+            tracker.set_draft(identifier, True)
+            self.assertTrue(tracker.snapshot[0]["draft"])
+            tracker.scan()
+            self.assertTrue(tracker.snapshot[0]["draft"])
+            self.assertNotIn("draft", tracker.managed[identifier])
+            tracker.set_draft(identifier, False)
+            self.assertFalse(tracker.snapshot[0]["draft"])
+            tracker.set_draft(identifier, True)
+            tracker.clear_drafts()
+            self.assertFalse(tracker.snapshot[0]["draft"])
+
+    def test_opens_only_the_directory_shown_on_a_window_record(self):
+        tracker = self.manager.agent_windows
+        identifier = uuid.uuid4().hex
+        project = self.root / "Project source"
+        project.mkdir()
+        tracker.snapshot = [{"id": identifier, "cwd": str(self.root), "agentCwd": str(project), "closed": False}]
+
+        def open_directory(path):
+            return self.manager.manage_agent_script({
+                "operation": "open-window-directory", "id": identifier, "directory": str(path),
+            })
+
+        with patch.object(pm.os, "startfile") as startfile:
+            self.assertEqual(open_directory(project), {"opened": str(project)})
+            startfile.assert_called_once_with(str(project))
+            with self.assertRaisesRegex(pm.ManagerError, "agent_window_directory_changed"):
+                open_directory(self.root)
+            tracker.snapshot[0].update(closed=True, agentCwd="")
+            self.assertEqual(open_directory(self.root), {"opened": str(self.root)})
+            tracker.snapshot[0]["cwd"] = str(project / "missing")
+            with self.assertRaisesRegex(pm.ManagerError, "agent_window_directory_missing"):
+                open_directory(project / "missing")
+            self.assertEqual(startfile.call_count, 2)
+
+    def test_reply_hook_is_idempotent_and_marks_only_its_window_unread(self):
+        from agent_reply_signal import install_reply_hook, record_reply
+
+        profile = self.root / "codex-profile"
+        profile.mkdir()
+        hooks_file = profile / "hooks.json"
+        existing = {"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "existing-hook"}]}]}}
+        hooks_file.write_bytes(pm.encode_json(existing))
+        self.assertTrue(install_reply_hook("codex", str(profile), pm.atomic_write))
+        before = hooks_file.read_bytes()
+        self.assertTrue(install_reply_hook("codex", str(profile), pm.atomic_write))
+        self.assertEqual(hooks_file.read_bytes(), before)
+        self.assertEqual(json.loads(before)["hooks"]["Stop"][0], existing["hooks"]["Stop"][0])
+
+        tracker = self.manager.agent_windows
+        first, second = uuid.uuid4().hex, uuid.uuid4().hex
+        tracker.managed[first] = {"id": first, "file": "first.bat", "hwnd": 100, "started": 1}
+        tracker.managed[second] = {"id": second, "file": "second.bat", "hwnd": 200, "started": 2}
+        tracker.state_path(first).write_bytes(b"{}")
+        seen = []
+        tracker.reply_observer = seen.append
+        with patch.object(tracker, "desktop") as desktop:
+            desktop.owns.return_value = True
+            desktop.title.return_value = "Fixture"
+            desktop.active_window.return_value = 200
+            payload = {"turn_id": "fixture-turn", "last_assistant_message": "private response"}
+            record_reply("codex", tracker.state_path(first), payload)
+            tracker.scan()
+            self.assertEqual(seen, [first])
+            self.assertEqual([row["id"] for row in tracker.snapshot if row["unreadReply"]], [first])
+            self.assertNotIn(b"private response", tracker.state_path(first).with_suffix(".reply.json").read_bytes())
+            record_reply("codex", tracker.state_path(first), payload)
+            tracker.scan()
+            self.assertEqual(seen, [first])
+            tracker.acknowledge_reply(first)
+            self.assertFalse(any(row["unreadReply"] for row in tracker.snapshot))
+
+    def test_window_image_replaces_emoji_and_survives_restore(self):
+        identifier = uuid.uuid4().hex
+        tracker = self.manager.agent_windows
+        tracker.managed[identifier] = {"id": identifier, "file": "fixture.bat", "alias": "Keep", "emoji": "🚀",
+                                       "hwnd": 0, "closed": True, "started": 1}
+        image = base64.b64encode(bytes((10, 20, 30, 255)) * 1600).decode("ascii")
+
+        def save(**fields):
+            return self.manager.manage_agent_script({"operation": "rename-window", "id": identifier,
+                                                     "alias": "Keep", **fields})
+
+        with patch.object(tracker, "desktop"), patch.object(tracker, "start"):
+            with self.assertRaisesRegex(pm.ManagerError, "invalid_agent_window_icon"):
+                save(iconImage="abc")
+            with self.assertRaisesRegex(pm.ManagerError, "invalid_agent_window_icon"):
+                save(iconImage=image, emoji="🚀")
+            save(iconImage=image)
+            self.assertEqual(tracker.record(identifier)["emoji"], "")
+            save()
+            self.assertEqual(tracker.record(identifier)["iconImage"], image)
+            self.assertTrue(tracker.launch("fixture.bat", identifier, restoring=True))
+            self.assertEqual(tracker.pending[identifier][0]["iconImage"], image)
+            tracker.cancel(identifier)
+            save(emoji="🧪")
+            self.assertEqual(tracker.record(identifier)["emoji"], "🧪")
+            self.assertEqual(tracker.record(identifier)["iconImage"], "")
 
     def test_focus_agent_window_uses_terminal_when_windows_denies_direct_activation(self):
         identifier = uuid.uuid4().hex
@@ -1373,7 +1564,7 @@ class ManagerTests(unittest.TestCase):
         identifier = uuid.uuid4().hex
         tracker = self.manager.agent_windows
         tracker.managed[identifier] = {"id": identifier, "file": reference, "started": 1, "hwnd": 123,
-                                       "alias": "Work", "profile": ["codex", script["home"]]}
+                                       "alias": "Work", "emoji": "\U0001f41b", "profile": ["codex", script["home"]]}
         tracker.state_path(identifier).write_bytes(pm.encode_json({"cwd": str(self.root)}))
         with (patch.object(tracker, "desktop") as desktop, patch.object(tracker, "start"),
               patch.object(pm.subprocess, "Popen") as launch):
@@ -1396,6 +1587,7 @@ class ManagerTests(unittest.TestCase):
             self.assertEqual(self.manager.manage_agent_script({"operation": "get-window-arguments", "id": identifier}),
                              {"arguments": arguments})
             self.manager.manage_agent_script({"operation": "restore-window", "id": identifier})
+            self.assertEqual(tracker.pending[identifier][0]["emoji"], "\U0001f41b")
             env = launch.call_args.kwargs["env"]
             self.assertEqual(env["PROXY_DESK_AGENT_WINDOW"], identifier)
             self.assertEqual(json.loads(env["PROXY_DESK_AGENT_WINDOW_RESTORE"])["launchArgs"], arguments.split())

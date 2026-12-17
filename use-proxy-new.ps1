@@ -233,6 +233,23 @@ try {
     Write-Host "IPIP 属地/运营商查询失败：$($_.Exception.Message)；出口 IP 已通过验证。" -ForegroundColor Yellow
 }
 
+if ($env:PROXY_DESK_AGENT_WINDOW_STATE -and $env:PROXY_DESK_REPLY_PYTHON -and
+    $AgentName -in @('codex', 'claude', 'gemini', 'antigravity')) {
+    $replyProfile = switch ($AgentName) {
+        'codex' { $env:CODEX_HOME }
+        'claude' { $env:CLAUDE_CONFIG_DIR }
+        'gemini' { $env:GEMINI_CLI_HOME }
+        default { '-' }
+    }
+    if ($replyProfile -and [IO.File]::Exists($env:PROXY_DESK_REPLY_PYTHON)) {
+        $replyHelper = Join-Path $PSScriptRoot 'agent_reply_signal.py'
+        if ([IO.File]::Exists($replyHelper)) {
+            & $env:PROXY_DESK_REPLY_PYTHON -I $replyHelper --install $AgentName $replyProfile
+            if ($LASTEXITCODE -ne 0) { Write-Warning 'Could not set up reply notifications for this Agent profile.' }
+        }
+    }
+}
+
 if ($resumeWindow.launchArgs.Count) {
     if ($IsolateAgentLogin -or $AgentName -eq 'antigravity') {
         $agentDirectory = if ($resumeWindow.argumentCwd) { $resumeWindow.argumentCwd } else { $resumeWindow.cwd }

@@ -1,7 +1,6 @@
 @echo off
 setlocal DisableDelayedExpansion
 cd /d "%~dp0"
-set "PROXY_DESK_LAUNCHER_CONSOLE=1"
 set "PROXY_DESK_PYTHON_EXE="
 where /q python.exe
 if not errorlevel 1 (
@@ -15,5 +14,11 @@ if not defined PROXY_DESK_PYTHON_EXE (
     pause
     exit /b 1
 )
-start "" "%SystemRoot%\System32\conhost.exe" "%PROXY_DESK_PYTHON_EXE%" "%~dp0proxy-manager.py" %*
+for %%P in ("%PROXY_DESK_PYTHON_EXE%") do set "PROXY_DESK_PYTHONW_EXE=%%~dpPpythonw.exe"
+if not exist "%PROXY_DESK_PYTHONW_EXE%" (
+    echo pythonw.exe was not found beside Python.
+    pause
+    exit /b 1
+)
+start "" "%PROXY_DESK_PYTHONW_EXE%" "%~dp0workbench_launcher.py" %*
 if errorlevel 1 pause

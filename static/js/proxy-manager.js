@@ -10,6 +10,47 @@ const TAB_HASHES = {nodes: "#nodes", agentEnvironments: "#agent-environments", b
 const tabFromLocation = () => Object.keys(TAB_HASHES).find(key => TAB_HASHES[key] === location.hash) || "nodes";
 let tab = tabFromLocation();
 let token = "";
+let workbenchStopped = false;
+let nodeDisplay;
+let nodeMigration = "";
+let savingNodeOrder = false;
+let syncingNodeDisplay = false;
+
+function workbenchConnection(key) {
+  const notice = $("#workbench-connection");
+  notice.textContent = key ? t(key) : "";
+  notice.classList.toggle("hidden", !key);
+}
+
+async function renewWorkbenchSession(signal) {
+  const session = await request("session", undefined, signal);
+  token = session.token;
+  $("#stop-workbench").classList.toggle("hidden", !session.managed);
+}
+
+async function watchWorkbench() {
+  const previous = token;
+  try {
+    await renewWorkbenchSession(AbortSignal.timeout(2000));
+    if (workbenchStopped && previous === token) return;
+    if (!state || previous !== token || !$("#workbench-connection").classList.contains("hidden")) {
+      if (!Object.keys(messages).length) await localize();
+      if (previous !== token) nodeDisplay = undefined;
+      await refresh({includeBrowser: false});
+      workbenchStopped = false;
+      workbenchConnection();
+      refreshTerminalPolicy().catch(() => {});
+    }
+  } catch {
+    workbenchConnection(workbenchStopped ? "workbenchStopped" : "workbenchReconnecting");
+  } finally {
+    if (state?.nodeDisplay && !document.hidden && !savingNodeOrder &&
+        !$(".node-group.is-dragging, #node-order-actions:popover-open")) {
+      syncNodeDisplay().catch(() => {});
+    }
+    setTimeout(watchWorkbench, 3000);
+  }
+}
 let busyCount = 0;
 let toastTimer;
 let actionHandler = null;
@@ -21,7 +62,6 @@ let upstreamDetection = 0;
 let activeUpstreamTest = "";
 let draftUpstreamTest = null;
 let terminalPolicy = null;
-const testResults = new Map();
 const activeNodeTests = new Set();
 const TEST_AGE_FORMATS = {
   zh: new Intl.RelativeTimeFormat("zh-CN", {style: "short"}),
@@ -218,9 +258,62 @@ function initScriptWindows() {
   const panels = new Map();
   let windows = new Map();
   let preview, active, timer, stream, drag, restored;
+  let pendingComposer;
+  let activeComposer;
+  let composerSequence = 0;
+  let composerRequest = Promise.resolve();
   let rowPress, windowDrag;
   let sequence = 0;
   let windowOrder = {};
+  let emojiCatalog;
+  const iconUrls = new Map();
+  function iconImageUrl(pixels) {
+    if (typeof pixels !== "string" || pixels.length !== 8536) return "";
+    if (iconUrls.has(pixels)) return iconUrls.get(pixels);
+    const canvas = document.createElement("canvas");
+    canvas.width = canvas.height = 40;
+    const context = canvas.getContext("2d");
+    if (!context) return "";
+    try {
+      const image = Uint8ClampedArray.from(atob(pixels), char => char.charCodeAt(0));
+      context.putImageData(new ImageData(image, 40, 40), 0, 0);
+      const url = canvas.toDataURL();
+      if (iconUrls.size >= 64) iconUrls.clear();
+      iconUrls.set(pixels, url);
+      return url;
+    } catch {
+      return "";
+    }
+  }
+  async function readWindowIcon(file) {
+    const bitmap = await createImageBitmap(file);
+    try {
+      const canvas = document.createElement("canvas");
+      canvas.width = canvas.height = 40;
+      const context = canvas.getContext("2d");
+      const scale = 40 / Math.max(bitmap.width, bitmap.height);
+      const width = bitmap.width * scale;
+      const height = bitmap.height * scale;
+      context.imageSmoothingQuality = "high";
+      context.drawImage(bitmap, (40 - width) / 2, (40 - height) / 2, width, height);
+      return btoa(String.fromCharCode(...context.getImageData(0, 0, 40, 40).data));
+    } finally {
+      bitmap.close();
+    }
+  }
+  async function emojiPreview(glyph) {
+    if (!glyph) return "";
+    const canvas = document.createElement("canvas");
+    canvas.width = canvas.height = 40;
+    const context = canvas.getContext("2d");
+    if (!context) return "";
+    try { await document.fonts.load('28px "Workbench Emoji"', glyph); } catch {}
+    context.font = '28px "Workbench Emoji", "Segoe UI Emoji", sans-serif';
+    context.textAlign = "center";
+    context.textBaseline = "middle";
+    context.fillText(glyph, 20, 21, 38);
+    return btoa(String.fromCharCode(...context.getImageData(0, 0, 40, 40).data));
+  }
   const sessions = file => {
     const key = scriptWindowKey(file);
     const rows = windows.get(key) || [];
@@ -231,10 +324,26 @@ function initScriptWindows() {
   const launch = control => control.closest(".script-launch");
   const controlFor = element => element.closest(".script-launch")?.querySelector("[data-terminal-script]");
   const badgeFor = control => $(".script-window-count", launch(control));
+  const unreadControl = $("#unread-window-replies");
+  const unreadWindows = () => [...windows.values()].flat().filter(row => row.unreadReply && !row.closed)
+    .sort((first, second) => second.replyAt - first.replyAt);
+  async function viewWindowReply(id) {
+    try {
+      const result = await request("agent-script", {operation: "view-window-reply", id});
+      if (!result.focused) toast(t("agentWindowFlashing"));
+    } catch (error) {
+      toast(errorText(error), true);
+    }
+  }
+  unreadControl.addEventListener("click", () => {
+    const reply = unreadWindows()[0];
+    if (reply) viewWindowReply(reply.id);
+  });
   const columnEdge = control => (control.closest(".entry-files") || control.closest(".script-record")).getBoundingClientRect().left;
   const useBottom = control => innerWidth <= 760 || columnEdge(control) < 262;
   const storageKey = () => `proxy-manager-window-panels:${state.configPath}`;
   const orderKey = () => `proxy-manager-window-order:${state.configPath}`;
+  const searchText = value => String(value ?? "").normalize("NFKC").toLowerCase().replace(/[\ufe0e\ufe0f]/g, "").replaceAll("\\", "/");
 
   function moveWindow(panel, source, target, after) {
     const order = sessions(panel.file).map(row => row.id);
@@ -249,20 +358,30 @@ function initScriptWindows() {
   function remember() {
     try {
       sessionStorage.setItem(storageKey(), JSON.stringify([...panels.values()].filter(panel => panel.fixed)
-        .map(({file, agent, left, top, bottom}) => ({file, agent, left, top, bottom}))));
+        .map(({file, agent, left, top, bottom, width, height, search}) =>
+          ({file, agent, left, top, bottom, width, height, query: search.value}))));
     } catch {}
   }
 
   function syncControls() {
+    const unread = unreadWindows();
+    unreadControl.classList.toggle("hidden", !unread.length);
+    if (unread.length) {
+      setLabel(unreadControl, t("unreadWindowReplies", {count: unread.length}));
+      unreadControl.dataset.tooltip = t("openNewestWindowReply");
+    }
     for (const control of $$("[data-terminal-script]")) {
       const badge = badgeFor(control);
       const number = count(control.dataset.id);
       const history = sessions(control.dataset.id).length - number;
+      const newReplies = sessions(control.dataset.id).filter(row => row.unreadReply && !row.closed).length;
       const panel = panels.get(scriptWindowKey(control.dataset.id));
       badge.textContent = number || (history ? "0" : "");
       badge.hidden = !number && !history;
       badge.classList.toggle("has-history", !number && history > 0);
-      badge.setAttribute("aria-label", history ? t("showWindowHistory", {count: number, history}) : t("showScriptWindows", {count: number}));
+      badge.classList.toggle("has-unread", newReplies > 0);
+      const windowLabel = history ? t("showWindowHistory", {count: number, history}) : t("showScriptWindows", {count: number});
+      badge.setAttribute("aria-label", newReplies ? `${windowLabel} · ${t("unreadWindowReplies", {count: newReplies})}` : windowLabel);
       badge.setAttribute("aria-pressed", !!panel?.fixed);
       control.setAttribute("aria-label", scriptRunLabel(control.dataset.id, number));
       for (const element of [control, badge]) {
@@ -325,15 +444,29 @@ function initScriptWindows() {
       element.style.top = `${Math.max(8, Math.min(box.top - 4, innerHeight - element.offsetHeight - 8))}px`;
       return;
     }
-    element.classList.toggle("is-bottom", panel.bottom);
-    element.style.removeProperty("width");
-    if (panel.bottom) {
+    const bottom = panel.bottom || innerWidth <= 760;
+    const resized = !bottom && Number.isFinite(panel.width) && Number.isFinite(panel.height);
+    element.classList.toggle("is-bottom", bottom);
+    element.classList.toggle("is-resized", resized);
+    element.style.width = resized ? `${Math.min(panel.width, document.documentElement.clientWidth - 16)}px` : "";
+    element.style.height = resized ? `${Math.min(panel.height, innerHeight - 16)}px` : "";
+    if (bottom) {
       element.style.removeProperty("left");
       element.style.removeProperty("top");
     } else {
       element.style.left = `${Math.max(8, Math.min(panel.left, document.documentElement.clientWidth - element.offsetWidth - 8))}px`;
       element.style.top = `${Math.max(8, Math.min(panel.top, innerHeight - element.offsetHeight - 8))}px`;
     }
+  }
+
+  function resizePanel(panel, bounds, dx, dy) {
+    pin(panel);
+    Object.assign(panel, {
+      bottom: false, left: bounds.left, top: bounds.top,
+      width: Math.max(340, Math.min(bounds.width + dx, document.documentElement.clientWidth - 16)),
+      height: Math.max(260, Math.min(bounds.height + dy, innerHeight - 16)),
+    });
+    place(panel);
   }
 
   function pin(panel) {
@@ -373,39 +506,60 @@ function initScriptWindows() {
       rowPress.redraw = true;
       return;
     }
-    const {element, list, editor, file} = panel;
-    const rows = sessions(file);
+    const {element, list, editor, file, search} = panel;
+    const allRows = sessions(file);
+    const terms = searchText(search.value).trim().split(/\s+/).filter(Boolean);
+    const rows = allRows.filter(row => {
+      const fields = [row.title, row.alias, row.emoji, row.cwd, row.agentCwd].map(searchText);
+      return terms.every(term => fields.some(field => field.includes(term)));
+    });
     const focused = list.contains(document.activeElement) ? document.activeElement : null;
     const scroll = list.scrollTop;
-    if (panel.editing && !rows.some(row => row.id === panel.editing)) {
+    if (panel.editing && !allRows.some(row => row.id === panel.editing)) {
       panel.editing = null;
+      panel.closeEmojiCatalog?.();
       editor.classList.add("hidden");
     }
     const view = document.createElement("template");
     view.innerHTML = rows.length ? rows.map(row => {
       const id = escapeHtml(row.id);
-      const status = t(row.closed ? "windowClosed" : row.foreground ? "windowForeground" : "windowBackground");
+      const composing = !row.closed && row.id === (activeComposer || pendingComposer?.id);
+      const status = t(row.closed ? "windowClosed" : composing ? "windowComposing" : row.foreground ? "windowForeground" : "windowBackground");
       const statusClass = row.closed ? " is-closed" :
         row.foreground ? " is-active is-foreground" : row.lastActive ? " is-active is-recent" : "";
       const name = row.alias || row.title;
       const argsEditable = state.agentWindowArguments &&
         (row.canEditArguments || ["claude", "codex", "gemini", "antigravity"].includes(panel.agent));
       const directory = row.agentCwd || row.cwd;
-      const directoryHint = row.agentCwd && row.agentCwd !== row.cwd
-        ? [t("windowAgentDirectory"), row.agentCwd, ...(row.cwd ? [t("windowShellDirectory"), row.cwd] : [])].join("\n")
-        : directory;
+      const pathSplit = directory ? Math.max(directory.lastIndexOf("\\"), directory.lastIndexOf("/")) + 1 : 0;
+      const directoryText = directory ? `<span class="script-window-directory" dir="ltr"${tooltipAttributes(directory)}>
+          <span>${escapeHtml(directory.slice(0, pathSplit))}</span><strong>${escapeHtml(directory.slice(pathSplit))}</strong>
+        </span>` : "";
+      const directoryButton = directory && state.agentWindowDirectoryLinks
+        ? `<button type="button" class="icon-button script-window-directory-button" data-window-directory="${escapeHtml(directory)}"
+            aria-label="${escapeHtml(t("openWindowDirectoryNamed", {path: directory}))}"${tooltipAttributes(`${t("openWindowDirectory")}\n${directory}`)}>${icon("folder")}</button>` : "";
       const contents = `
-          <span class="script-window-label"><strong${tooltipAttributes(row.title)}>${escapeHtml(row.title)}</strong>${row.alias ? ` <small class="script-window-alias">${escapeHtml(row.alias)}</small>` : ""}</span>
-          ${directory ? `<small class="script-window-directory"${tooltipAttributes(directoryHint)}>${escapeHtml(directory)}</small>` : ""}
+          <span class="script-window-label"><strong${tooltipAttributes(row.title)}>${escapeHtml(row.title)}</strong>${row.alias ? ` <small class="script-window-alias">${escapeHtml(row.alias)}</small>` : ""}${row.draft ? `<span class="script-window-draft" role="img" aria-label="${escapeHtml(t("windowHasDraft"))}"${tooltipAttributes(t("windowHasDraft"))}></span>` : ""}</span>
+          ${directoryText}
           ${row.arguments ? `<code class="script-window-arguments"${tooltipAttributes(row.arguments)}>${escapeHtml(row.arguments)}</code>` : ""}`;
       const open = `<button type="button" class="icon-button script-window-open" data-open-window="${id}" aria-label="${escapeHtml(t("openAgentWindowNamed", {name}))}"${tooltipAttributes(t("openAgentWindow"))}>${icon("power")}</button>`;
       const terminate = `<button type="button" class="icon-button script-window-terminate" data-terminate-window="${id}" aria-label="${escapeHtml(t("closeAgentWindowNamed", {name}))}"${tooltipAttributes(t("closeAgentWindow"))}>${icon("powerOff")}</button>`;
-      return `<div class="script-window-row${statusClass}" data-window-record-id="${id}">
-        ${rows.length > 1 ? `<button type="button" class="icon-button script-window-grip" data-order-window="${id}" draggable="true" aria-label="${escapeHtml(t("reorderAgentWindow", {name}))}">${icon("grip")}</button>` : ""}
+      const image = iconImageUrl(row.iconImage);
+      const badge = image ? `<span class="script-window-emoji"><img class="script-window-icon-image" src="${image}" alt=""></span>` :
+        row.emoji ? `<span class="script-window-emoji">${escapeHtml(row.emoji)}</span>` : "";
+      return `<div class="script-window-row${statusClass}${composing ? " is-composing" : ""}${directoryButton ? " has-directory-button" : ""}" data-window-record-id="${id}">
+        ${badge || rows.length > 1 ? `<div class="script-window-rail">
+          ${badge}
+          ${rows.length > 1 ? `<button type="button" class="icon-button script-window-grip" data-order-window="${id}" draggable="true" aria-label="${escapeHtml(t("reorderAgentWindow", {name}))}">${icon("grip")}</button>` : ""}
+        </div>` : ""}
         ${row.closed
           ? `<div class="script-window-info">${contents}</div>`
-          : `<button type="button" class="script-window-focus" data-window-id="${id}"${row.lastActive ? ' aria-current="true"' : ""}>${contents}</button>`}
-        <span class="script-window-status">${escapeHtml(status)}</span>
+          : `<button type="button" id="${element.id}-window-${id}" class="script-window-focus" data-window-id="${id}"${composing || (!pendingComposer && row.lastActive) ? ' aria-current="true"' : ""}>${contents}</button>`}
+        ${directoryButton}
+        <div class="script-window-state-labels">
+          ${row.unreadReply && !row.closed ? `<button type="button" class="script-window-reply" data-view-window-reply="${id}"${tooltipAttributes(t("viewWindowReplyNamed", {name}))}>${escapeHtml(t("windowUnreadReply"))}</button>` : ""}
+          <span class="script-window-status">${escapeHtml(status)}</span>
+        </div>
         <div class="script-window-buttons">
           ${row.closed ? open : state.agentWindowRecovery ? terminate : ""}
           ${state.agentWindowAliases ? `<button type="button" class="icon-button script-window-rename" data-rename-window="${id}" aria-label="${escapeHtml(t("renameAgentWindow", {name}))}"${tooltipAttributes(t("renameAgentWindow", {name}))}>${icon("edit")}</button>` : ""}
@@ -413,7 +567,7 @@ function initScriptWindows() {
           ${state.agentWindowArguments ? `<button type="button" class="icon-button script-window-terminate" data-forget-window="${id}" aria-label="${escapeHtml(t("forgetAgentWindow"))}"${tooltipAttributes(t("forgetAgentWindow"))}>${icon("trash")}</button>` : ""}
         </div>
       </div>`;
-    }).join("") : `<p class="script-window-empty">${escapeHtml(t("noOpenScriptWindows"))}</p>`;
+    }).join("") : `<p class="script-window-empty" role="status">${escapeHtml(t(terms.length ? "noMatchingScriptWindows" : "noOpenScriptWindows"))}</p>`;
 
     // Keep each row attached so live title updates cannot restart or cancel its state animation.
     const previous = new Map($$("[data-window-record-id]", list).map(row => [row.dataset.windowRecordId, row]));
@@ -421,7 +575,8 @@ function initScriptWindows() {
       const current = previous.get(next.dataset.windowRecordId);
       if (!current) return next;
       if (current.className !== next.className) {
-        const gainedForeground = next.classList.contains("is-foreground") && !current.classList.contains("is-foreground");
+        const gainedForeground = next.classList.contains("is-foreground") && !next.classList.contains("is-composing") &&
+          !current.classList.contains("is-foreground");
         current.toggleAttribute("data-foreground-pulse", gainedForeground && !matchMedia("(prefers-reduced-motion: reduce)").matches);
         current.className = next.className;
       }
@@ -435,6 +590,7 @@ function initScriptWindows() {
     nextRows.forEach((row, index) => {
       if (list.children[index] !== row) list.insertBefore(row, list.children[index] || null);
     });
+    syncKeyboardWindow(panel);
     list.scrollTop = scroll;
     if (focused && document.activeElement !== focused) {
       const replacement = $$("button", list).find(button => Object.entries(focused.dataset)
@@ -442,6 +598,28 @@ function initScriptWindows() {
       (replacement || panel.closeButton).focus({preventScroll: true});
     }
     place(panel);
+  }
+
+  function syncKeyboardWindow(panel, scroll = false) {
+    const {list, search} = panel;
+    let active;
+    for (const row of $$(".script-window-row", list)) {
+      const control = $("[data-window-id]", row);
+      const selected = !!control && control.dataset.windowId === panel.keyboardWindow;
+      row.classList.toggle("is-keyboard-choice", selected);
+      if (selected) active = control;
+    }
+    if (!active) {
+      search.removeAttribute("aria-activedescendant");
+      return;
+    }
+    search.setAttribute("aria-activedescendant", active.id);
+    if (scroll) {
+      const item = active.closest(".script-window-row").getBoundingClientRect();
+      const area = list.getBoundingClientRect();
+      if (item.top < area.top) list.scrollTop -= area.top - item.top;
+      else if (item.bottom > area.bottom) list.scrollTop += item.bottom - area.bottom;
+    }
   }
 
   function createPanel(file, agent, parent, options) {
@@ -453,12 +631,66 @@ function initScriptWindows() {
     $(".script-windows-logo", element).innerHTML = agentLogo(agent) || icon("terminal");
     $(".script-window-path", element).textContent = scriptAbsolutePath(file);
     const list = $(".script-windows-list", element);
+    const search = $(".script-window-search", element);
+    const resize = $(".script-window-resize", element);
     const editor = $(".script-window-editor", element);
     const newButton = $("[data-new-window]", element);
     const pinButton = $("[data-pin-window-panel]", element);
     const closeButton = $("[data-close-window-panel]", element);
     const header = $(".script-windows-header", element);
-    const panel = {key: scriptWindowKey(file), file, agent, element, list, editor, pinButton, closeButton, ...options};
+    const panel = {key: scriptWindowKey(file), file, agent, element, list, editor, search, pinButton, closeButton, ...options};
+    search.value = panel.query || "";
+    search.placeholder = t("filterScriptWindows");
+    search.setAttribute("aria-label", search.placeholder);
+    search.setAttribute("aria-description", t("filterScriptWindowsKeyboard"));
+    search.dataset.tooltip = t("filterScriptWindowsKeyboard");
+    list.id = `${element.id}-results`;
+    search.setAttribute("aria-controls", list.id);
+    resize.dataset.tooltip = t("resizeScriptWindowPanel");
+    resize.setAttribute("aria-label", resize.dataset.tooltip);
+    search.addEventListener("input", () => {
+      panel.keyboardWindow = undefined;
+      list.scrollTop = 0;
+      draw(panel);
+      if (panel.fixed) remember();
+    });
+    search.addEventListener("keydown", event => {
+      if (event.isComposing || !["ArrowUp", "ArrowDown", "Enter"].includes(event.key)) return;
+      event.preventDefault();
+      const choices = $$("[data-window-id]", list);
+      if (!choices.length) return;
+      const index = choices.findIndex(button => button.dataset.windowId === panel.keyboardWindow);
+      if (event.key === "Enter") {
+        (choices[index] || choices[0]).click();
+        return;
+      }
+      const next = event.key === "ArrowDown" ? (index + 1) % choices.length :
+        (index < 0 ? choices.length - 1 : (index - 1 + choices.length) % choices.length);
+      panel.keyboardWindow = choices[next].dataset.windowId;
+      syncKeyboardWindow(panel, true);
+    });
+    let sizing;
+    resize.addEventListener("pointerdown", event => {
+      if (event.button !== 0 || sizing) return;
+      sizing = {pointer: event.pointerId, x: event.clientX, y: event.clientY, bounds: element.getBoundingClientRect()};
+      resize.setPointerCapture(event.pointerId);
+    });
+    resize.addEventListener("pointermove", event => {
+      if (sizing?.pointer !== event.pointerId) return;
+      resizePanel(panel, sizing.bounds, event.clientX - sizing.x, event.clientY - sizing.y);
+    });
+    resize.addEventListener("lostpointercapture", () => {
+      sizing = null;
+      if (panel.fixed) remember();
+    });
+    resize.addEventListener("keydown", event => {
+      const delta = {ArrowLeft: [-24, 0], ArrowRight: [24, 0], ArrowUp: [0, -24], ArrowDown: [0, 24]}[event.key];
+      if (!delta) return;
+      event.preventDefault();
+      event.stopPropagation();
+      resizePanel(panel, element.getBoundingClientRect(), ...delta);
+      remember();
+    });
     pinButton.innerHTML = icon("pin");
     closeButton.innerHTML = icon("close");
     newButton.innerHTML = icon("plus");
@@ -471,6 +703,188 @@ function initScriptWindows() {
     $$("[data-i18n]", element).forEach(control => setLabel(control, t(control.dataset.i18n)));
     const aliasInput = editor.elements.alias;
     aliasInput.placeholder = t(aliasInput.dataset.placeholder);
+    const emojiEditor = $(".script-window-emoji-editor", editor);
+    const emojiInput = editor.elements.emoji;
+    const emojiPresets = $(".script-window-emoji-presets", editor);
+    const emojiDraft = $(".script-window-emoji-draft", editor);
+    const iconFile = editor.elements.iconFile;
+    const imagePreview = $(".script-window-image-preview", editor);
+    const uploadIcon = $("[data-window-icon-upload]", editor);
+    emojiInput.placeholder = t(emojiInput.dataset.placeholder);
+    emojiPresets.setAttribute("aria-label", t("agentWindowEmoji"));
+    const catalogToggle = $("[data-window-emoji-toggle]", editor);
+    const catalogPanel = $(".script-window-emoji-picker", editor);
+    const catalogGrid = $(".script-window-emoji-grid", editor);
+    const catalogStatus = $("[role=status]", catalogPanel);
+    const catalogSearch = editor.elements.emojiSearch;
+    const catalogGroup = editor.elements.emojiGroup;
+    const pages = $$("[data-emoji-page]", catalogPanel);
+    let catalogIndex = 0;
+    let catalogGroups;
+    let savedEmoji = "";
+    let savedIcon = "";
+    let draftIcon = "";
+    let pendingIconUpload;
+    function updateEmojiSelection() {
+      $$("[data-emoji-value]", emojiEditor).forEach(button => {
+        button.setAttribute("aria-pressed", String(!draftIcon && button.dataset.emojiValue === emojiInput.value));
+      });
+      const url = iconImageUrl(draftIcon);
+      if (url) imagePreview.src = url;
+      else imagePreview.removeAttribute("src");
+      imagePreview.classList.toggle("hidden", !url);
+      emojiDraft.classList.toggle("hidden", emojiInput.value.trim() === savedEmoji && draftIcon === savedIcon);
+    }
+    function chooseEmoji(value) {
+      if (!panel.editing) return;
+      aliasError.textContent = "";
+      pendingIconUpload = undefined;
+      draftIcon = "";
+      emojiInput.value = value;
+      updateEmojiSelection();
+    }
+    emojiInput.addEventListener("input", () => {
+      pendingIconUpload = undefined;
+      if (emojiInput.value.trim()) draftIcon = "";
+      updateEmojiSelection();
+    });
+    uploadIcon.addEventListener("click", () => iconFile.click());
+    iconFile.addEventListener("change", async () => {
+      const file = iconFile.files[0];
+      iconFile.value = "";
+      if (!file || !panel.editing) return;
+      if (file.size > 10 * 1024 * 1024) {
+        aliasError.textContent = t("agentWindowIconTooLarge");
+        return;
+      }
+      const upload = pendingIconUpload = Symbol();
+      aliasError.textContent = "";
+      try {
+        const image = await readWindowIcon(file);
+        if (pendingIconUpload !== upload) return;
+        draftIcon = image;
+        emojiInput.value = "";
+        updateEmojiSelection();
+      } catch {
+        if (pendingIconUpload === upload) aliasError.textContent = t("error.invalid_agent_window_icon");
+      } finally {
+        if (pendingIconUpload === upload) pendingIconUpload = undefined;
+      }
+    });
+    const setCatalogVisible = visible => {
+      catalogPanel.classList.toggle("hidden", !visible);
+      element.classList.toggle("is-choosing-emoji", visible);
+      catalogToggle.setAttribute("aria-expanded", String(visible));
+      place(panel);
+    };
+    panel.closeEmojiCatalog = () => setCatalogVisible(false);
+    const renderCatalog = () => {
+      if (!catalogGroups || catalogPanel.classList.contains("hidden")) return;
+      const terms = searchText(catalogSearch.value).trim().split(/\s+/).filter(Boolean);
+      const source = catalogGroup.value ? catalogGroups[catalogGroup.value] : Object.values(catalogGroups).flat();
+      const matches = source.filter(item => terms.every(term => searchText(item.join(" ")).includes(term)));
+      const styles = getComputedStyle(element);
+      const bottomPadding = parseFloat(styles.paddingBottom) + parseFloat(styles.borderBottomWidth);
+      const controls = editor.offsetTop + editor.offsetHeight - catalogGrid.offsetHeight + bottomPadding;
+      const cellStep = 34;
+      const columns = Math.max(1, Math.floor((catalogGrid.clientWidth + 2) / cellStep));
+      const rows = Math.max(1, Math.floor((innerHeight - 16 - controls + 2) / cellStep));
+      const size = columns * rows;
+      catalogIndex = Math.max(0, Math.min(catalogIndex, Math.ceil(matches.length / size) - 1));
+      catalogGrid.style.setProperty("--emoji-columns", columns);
+      const start = catalogIndex * size;
+      const cell = document.createDocumentFragment();
+      for (const [glyph, english, chinese] of matches.slice(start, start + size)) {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "secondary";
+        button.textContent = glyph;
+        button.dataset.emojiValue = glyph;
+        button.dataset.tooltip = language === "zh" && chinese ? chinese : english;
+        button.setAttribute("aria-label", button.dataset.tooltip);
+        cell.append(button);
+      }
+      catalogGrid.replaceChildren(cell);
+      updateEmojiSelection();
+      catalogStatus.textContent = matches.length
+        ? t("agentWindowEmoji.results", {start: start + 1, end: Math.min(start + size, matches.length), count: matches.length})
+        : t("agentWindowEmoji.empty");
+      pages[0].disabled = catalogIndex === 0;
+      pages[1].disabled = start + size >= matches.length;
+      place(panel);
+    };
+    panel.resizeEmojiCatalog = renderCatalog;
+    catalogToggle.addEventListener("click", async () => {
+      if (!catalogPanel.classList.contains("hidden")) {
+        setCatalogVisible(false);
+        return;
+      }
+      setCatalogVisible(true);
+      if (!catalogGroups) {
+        catalogStatus.textContent = t("loading");
+        try {
+          emojiCatalog ||= fetch("/static/emoji-catalog.json").then(response => {
+            if (!response.ok) throw new Error("emoji_catalog_unavailable");
+            return response.json();
+          }).catch(error => { emojiCatalog = undefined; throw error; });
+          catalogGroups = (await emojiCatalog).groups;
+          catalogGroup.replaceChildren(new Option(t("agentWindowEmoji.all"), ""));
+          Object.keys(catalogGroups).forEach(group => {
+            catalogGroup.add(new Option(t(`agentWindowEmoji.group.${group}`), group));
+          });
+        } catch {
+          catalogStatus.textContent = t("agentWindowEmoji.loadFailed");
+          return;
+        }
+      }
+      if (catalogPanel.classList.contains("hidden") || !panel.editing) return;
+      renderCatalog();
+      catalogSearch.focus();
+    });
+    catalogSearch.placeholder = t(catalogSearch.dataset.placeholder);
+    catalogSearch.setAttribute("aria-label", catalogSearch.placeholder);
+    catalogGroup.setAttribute("aria-label", t("agentWindowEmoji.category"));
+    for (const field of [catalogSearch, catalogGroup]) {
+      field.addEventListener(field === catalogSearch ? "input" : "change", () => {
+        catalogIndex = 0;
+        renderCatalog();
+      });
+    }
+    catalogSearch.addEventListener("keydown", event => {
+      if (event.key === "Enter") {
+        event.preventDefault();
+        $("[data-emoji-value]", catalogGrid)?.click();
+      }
+    });
+    catalogPanel.addEventListener("keydown", event => {
+      if (event.key === "Escape") {
+        event.stopPropagation();
+        setCatalogVisible(false);
+        catalogToggle.focus();
+      }
+    });
+    pages.forEach(button => button.addEventListener("click", () => {
+      catalogIndex += Number(button.dataset.emojiPage);
+      renderCatalog();
+    }));
+    catalogGrid.addEventListener("click", event => {
+      const button = event.target.closest("[data-emoji-value]");
+      if (!button) return;
+      chooseEmoji(button.dataset.emojiValue);
+    });
+    for (const [value, key] of [["🛠️", "dev"], ["🐛", "debug"], ["🧪", "test"], ["📚", "docs"],
+      ["🚀", "release"], ["💡", "ideas"], ["", "clear"]]) {
+      const control = document.createElement("button");
+      control.type = "button";
+      control.className = "secondary";
+      const label = t(`agentWindowEmoji.${key}`);
+      control.textContent = value || label;
+      control.dataset.emojiValue = value;
+      control.setAttribute("aria-label", label);
+      control.dataset.tooltip = label;
+      control.addEventListener("click", () => chooseEmoji(value));
+      emojiPresets.append(control);
+    }
     const aliasError = $(".form-error", editor);
     panels.set(panel.key, panel);
     parent.append(element);
@@ -480,6 +894,8 @@ function initScriptWindows() {
       const button = $$("button", list).find(item => item.dataset[key] === panel.editing);
       panel.editing = null;
       panel.pendingEdit = null;
+      pendingIconUpload = undefined;
+      setCatalogVisible(false);
       editor.classList.add("hidden");
       (button || closeButton).focus({preventScroll: true});
       place(panel);
@@ -491,10 +907,13 @@ function initScriptWindows() {
       if (event.animationName === "script-window-foreground-pulse") event.target.removeAttribute("data-foreground-pulse");
     });
     element.addEventListener("keydown", event => {
-      if (event.key !== "Escape") return;
+      if (event.key !== "Escape" || event.isComposing) return;
       event.preventDefault();
       event.stopPropagation();
-      if (panel.editing) finishEditing();
+      if (event.target === search && search.value) {
+        search.value = "";
+        search.dispatchEvent(new Event("input"));
+      } else if (panel.editing) finishEditing();
       else close(panel, true);
     });
     pinButton.addEventListener("click", () => pin(panel));
@@ -540,7 +959,7 @@ function initScriptWindows() {
       const id = panel.editing;
       const edit = panel.pendingEdit;
       const submit = $('button[type="submit"]', editor);
-      if (!id || submit.disabled) return;
+      if (!id || submit.disabled || pendingIconUpload) return;
       if (panel.argumentTemplate && /^(?:resume|--resume)\s+UUID(?:\s|$)/.test(aliasInput.value.trimStart())) {
         aliasError.textContent = t("agentWindowReplaceUUID");
         const index = aliasInput.value.indexOf("UUID");
@@ -554,6 +973,10 @@ function initScriptWindows() {
         const update = panel.editArguments
           ? {operation: "save-window-arguments", id, arguments: aliasInput.value}
           : {operation: "rename-window", id, alias: aliasInput.value};
+        if (!panel.editArguments && (emojiInput.value.trim() !== savedEmoji || draftIcon !== savedIcon)) {
+          update.emoji = emojiInput.value.trim();
+          update.iconImage = draftIcon;
+        }
         await request("agent-script", update);
         if (panel.pendingEdit === edit && panel.editing === id && element.isConnected) finishEditing();
       } catch (error) {
@@ -617,6 +1040,21 @@ function initScriptWindows() {
       draw(panel);
     });
     list.addEventListener("click", async event => {
+      const reply = event.target.closest("[data-view-window-reply]");
+      if (reply) {
+        await viewWindowReply(reply.dataset.viewWindowReply);
+        return;
+      }
+      const directory = event.target.closest("[data-window-directory]");
+      if (directory) {
+        const id = directory.closest("[data-window-record-id]").dataset.windowRecordId;
+        try {
+          await request("agent-script", {operation: "open-window-directory", id, directory: directory.dataset.windowDirectory});
+        } catch (error) {
+          toast(errorText(error), true);
+        }
+        return;
+      }
       const rename = event.target.closest("[data-rename-window]");
       const argumentsButton = event.target.closest("[data-edit-window-args]");
       if (rename || argumentsButton) {
@@ -640,6 +1078,12 @@ function initScriptWindows() {
         aliasInput.maxLength = argumentsButton ? 4096 : 80;
         aliasInput.placeholder = t(argumentsButton ? "agentWindowArgumentsPlaceholder" : aliasInput.dataset.placeholder);
         aliasInput.value = panel.argumentTemplate || value;
+        pendingIconUpload = undefined;
+        draftIcon = savedIcon = row.iconImage || "";
+        emojiInput.value = savedEmoji = draftIcon ? "" : row.emoji || "";
+        updateEmojiSelection();
+        setCatalogVisible(false);
+        emojiEditor.classList.toggle("hidden", !!argumentsButton);
         $(".script-window-args-hint", editor).classList.toggle("hidden", !argumentsButton);
         aliasError.textContent = "";
         editor.classList.remove("hidden");
@@ -675,18 +1119,52 @@ function initScriptWindows() {
         }, true, "closeAgentWindow");
         return;
       }
-      const windowButton = event.target.closest("[data-window-id], [data-open-window]");
+      const windowButton = event.target.closest("[data-window-id], [data-open-window]") ||
+        event.target.closest(".script-window-emoji")?.closest(".script-window-row").querySelector("[data-window-id]");
       if (!windowButton) return;
       const opening = !!windowButton.dataset.openWindow;
       const id = windowButton.dataset.openWindow || windowButton.dataset.windowId;
       const row = sessions(file).find(item => item.id === id);
       if (!row || !!row.closed !== opening) return;
       if (opening) windowButton.disabled = true;
+      let selection;
       try {
-        const result = await request("agent-script", {operation: opening ? "restore-window" : "focus-window", id});
-        if (opening) toast(t("agentWindowRestoring"));
-        else if (!result.focused) toast(t("agentWindowFlashing"));
-      } catch (error) { toast(errorText(error), true); }
+        const close = windowButton.closest(".script-window-row").querySelector("[data-terminate-window]");
+        const bounds = (close || windowButton).getBoundingClientRect();
+        const left = event.detail ? event.screenX - event.clientX : window.screenX;
+        const top = event.detail ? event.screenY - event.clientY : window.screenY + window.outerHeight - window.innerHeight;
+        const x = Math.round((left + bounds.right + 7) * devicePixelRatio);
+        const y = Math.round((top + bounds.top) * devicePixelRatio);
+        const below = Math.round((top + windowButton.closest(".script-window-row").getBoundingClientRect().bottom + 7) * devicePixelRatio);
+        if (!opening) {
+          pendingComposer = selection = {id, sequence: ++composerSequence};
+          panels.forEach(draw);
+          setTimeout(() => {
+            if (pendingComposer !== selection) return;
+            pendingComposer = undefined;
+            panels.forEach(draw);
+          }, 1600);
+        }
+        if (opening) {
+          await request("agent-script", {operation: "restore-window", id});
+          toast(t("agentWindowRestoring"));
+        } else {
+          const previewImage = await emojiPreview(row.emoji);
+          const operation = composerRequest.then(() => {
+            if (selection.sequence !== composerSequence) return;
+            return request("agent-script", {operation: "compose-window", id, x, y, below, language, emojiPreview: previewImage});
+          });
+          composerRequest = operation.catch(() => {});
+          const result = await operation;
+          if (result && selection.sequence === composerSequence && !result.focused) toast(t("agentWindowFlashing"));
+        }
+      } catch (error) {
+        if (selection && pendingComposer === selection) {
+          pendingComposer = undefined;
+          panels.forEach(draw);
+        }
+        toast(errorText(error), true);
+      }
       finally { if (opening) windowButton.disabled = false; }
     });
     return panel;
@@ -771,7 +1249,9 @@ function initScriptWindows() {
     const badge = event.target.closest("button.script-window-count");
     if (!badge) return closeOutside(event);
     const panel = show(controlFor(badge), true);
-    if (event.detail === 0 && panel) ($("[data-window-id], [data-open-window]", panel.list) || panel.closeButton).focus();
+    if (!panel) return;
+    if (event.detail === 0) ($("[data-window-id], [data-open-window]", panel.list) || panel.search).focus();
+    else if (innerWidth > 760 && event.pointerType !== "touch") panel.search.focus({preventScroll: true});
   });
   document.addEventListener("close", event => {
     for (const panel of panels.values()) {
@@ -798,7 +1278,10 @@ function initScriptWindows() {
   document.addEventListener("scroll", event => {
     if (preview && !preview.element.contains(event.target)) place(preview);
   }, true);
-  window.addEventListener("resize", () => panels.forEach(place));
+  window.addEventListener("resize", () => panels.forEach(panel => {
+    place(panel);
+    panel.resizeEmojiCatalog?.();
+  }));
 
   function connect() {
     if (!state?.agentWindows) return;
@@ -816,7 +1299,8 @@ function initScriptWindows() {
         if (typeof item?.file !== "string" || !Number.isFinite(item.left) || !Number.isFinite(item.top) ||
             panels.has(scriptWindowKey(item.file))) continue;
         draw(createPanel(item.file, item.agent, document.body,
-          {fixed: true, left: item.left, top: item.top, bottom: !!item.bottom}));
+          {fixed: true, left: item.left, top: item.top, bottom: !!item.bottom,
+            width: item.width, height: item.height, query: typeof item.query === "string" ? item.query : ""}));
       }
       syncControls();
     }
@@ -825,7 +1309,12 @@ function initScriptWindows() {
     stream = events;
     events.onmessage = event => {
       windows = new Map();
+      activeComposer = undefined;
       for (const session of JSON.parse(event.data)) {
+        if (session.composing) {
+          activeComposer = session.id;
+          if (pendingComposer?.id === session.id) pendingComposer = undefined;
+        }
         const key = scriptWindowKey(session.file);
         if (!windows.has(key)) windows.set(key, []);
         windows.get(key).push(session);
@@ -835,11 +1324,10 @@ function initScriptWindows() {
     };
     events.onerror = () => {
       events.close();
-      setTimeout(async () => {
-        try { token = (await request("session")).token; } catch {}
+      setTimeout(() => {
         stream = null;
         connect();
-      }, 1500);
+      }, 3000);
     };
   }
 
@@ -897,27 +1385,69 @@ function testResultKey(id) {
   return `proxy-manager-test:${state.configPath}:${id}`;
 }
 
-function readTestResult(id) {
-  const key = testResultKey(id);
-  const current = testResults.get(key);
+function legacyTestResult(id) {
   try {
-    const saved = JSON.parse(localStorage.getItem(key));
-    if (Number.isFinite(saved?.at) && Number.isFinite(new Date(saved.at).getTime()) && (saved.result || saved.error) &&
-        (!current || saved.startedAt >= current.startedAt)) return saved;
-  } catch {
-    return current;
-  }
-  return current;
+    const saved = JSON.parse(localStorage.getItem(testResultKey(id)));
+    if (Number.isSafeInteger(saved?.at) && (saved.result || saved.error)) return saved;
+  } catch {}
 }
 
-function saveTestResult(id, record) {
-  if (readTestResult(id)?.startedAt > record.startedAt) return;
-  const key = testResultKey(id);
-  testResults.set(key, record);
+function readTestResult(id) {
+  return nodeDisplay?.tests[id] || (!nodeMigration && legacyTestResult(id)) || undefined;
+}
+
+function acceptNodeDisplay(display) {
+  if (!display || (nodeDisplay && display.version <= nodeDisplay.version)) return false;
+  nodeDisplay = display;
+  return true;
+}
+
+function legacyNodeOrder() {
   try {
-    localStorage.setItem(key, JSON.stringify(record));
-  } catch {
-    toast(t("testStorageUnavailable"), true);
+    const order = JSON.parse(localStorage.getItem(nodeOrderKey()));
+    if (Array.isArray(order)) return order;
+  } catch {}
+}
+
+async function importBrowserNodeDisplay() {
+  const marker = `proxy-manager-node-display-import:${state.configPath}`;
+  if (nodeMigration === marker) return;
+  try {
+    if (localStorage.getItem(marker)) {
+      nodeMigration = marker;
+      return;
+    }
+  } catch {}
+  const order = legacyNodeOrder();
+  const records = state.entries.flatMap(({id}) => {
+    const record = legacyTestResult(id);
+    return record ? [[id, record]] : [];
+  });
+  if (order?.length || records.length) {
+    for (let index = 0; index < Math.max(records.length, 1); index += 20) {
+      const tests = Object.fromEntries(records.slice(index, index + 20));
+      const {display} = await request("node-display", {operation: "import", order, tests});
+      acceptNodeDisplay(display);
+    }
+  }
+  nodeMigration = marker;
+  try { localStorage.setItem(marker, "1"); } catch {}
+}
+
+async function syncNodeDisplay({renderUpdates = true} = {}) {
+  if (syncingNodeDisplay) return;
+  syncingNodeDisplay = true;
+  const version = nodeDisplay?.version;
+  try {
+    await importBrowserNodeDisplay();
+    const since = nodeDisplay?.version ?? "";
+    const {display} = await request(`node-display?since=${since}`, undefined, AbortSignal.timeout(2500));
+    if (renderUpdates && (savingNodeOrder || $(".node-group.is-dragging, #node-order-actions:popover-open"))) return;
+    acceptNodeDisplay(display);
+  } finally {
+    syncingNodeDisplay = false;
+    if (renderUpdates && version !== nodeDisplay?.version && tab === "nodes" &&
+        !savingNodeOrder && !$(".node-group.is-dragging, #node-order-actions:popover-open")) refreshNodeTests();
   }
 }
 
@@ -932,8 +1462,8 @@ function errorText(error) {
   return `${t(key)}${error.detail ? `\n${error.detail}` : ""}`;
 }
 
-async function request(path, payload) {
-  const options = {cache: "no-store"};
+async function request(path, payload, signal) {
+  const options = {cache: "no-store", signal};
   if (payload !== undefined) {
     options.method = "POST";
     options.headers = {"Content-Type": "application/json", "X-Manager-Token": token};
@@ -944,7 +1474,7 @@ async function request(path, payload) {
   // The server rejects stale tokens before running any action.
   // Keep the original payload and revision when renewing a restarted session.
   if (options.method === "POST" && response.status === 403 && result.error === "forbidden") {
-    token = (await request("session")).token;
+    await renewWorkbenchSession();
     options.headers["X-Manager-Token"] = token;
     response = await fetch(`/api/${path}`, options);
     result = await response.json();
@@ -986,6 +1516,9 @@ async function localize() {
   messages = await request(`i18n/${language}`);
   document.documentElement.lang = language === "zh" ? "zh-CN" : "en";
   document.title = t("title");
+  if (new URLSearchParams(location.search).has("workbench") && location.port !== "18765") {
+    document.title += ` [${location.port}]`;
+  }
   $$("[data-i18n]").forEach(el => setLabel(el, t(el.dataset.i18n)));
   const agentSelect = $("#environment-form").elements.agent;
   if (supportsOptionGraphics(agentSelect)) {
@@ -1007,6 +1540,10 @@ async function localize() {
 
 async function refresh({includeBrowser = true} = {}) {
   state = await request("state");
+  if (state.nodeDisplay) {
+    try { await syncNodeDisplay({renderUpdates: false}); }
+    catch { toast(t("nodeDisplayUnavailable"), true); }
+  }
   render();
   scriptWindows.connect();
   if (includeBrowser) await refreshBrowserStatus();
@@ -1401,9 +1938,7 @@ function orderedNodeVariants() {
     if (!groups.has(key)) groups.set(key, []);
     groups.get(key).push({node, entries: state.entries.filter(entry => entry.nodeId === node.id)});
   }
-  let saved;
-  try { saved = JSON.parse(localStorage.getItem(nodeOrderKey())); }
-  catch { return groups; }
+  const saved = nodeDisplay?.order ?? (!nodeMigration && legacyNodeOrder());
   if (!Array.isArray(saved)) return groups;
   const preferred = new Set(saved.filter(id => hosts.has(id)).map(id => hosts.get(id)));
   const order = [...groups.keys()].filter(host => !preferred.has(host)).concat([...preferred]);
@@ -1565,7 +2100,8 @@ function initNodeOrdering() {
   let insertion = null;
   let opener = null;
 
-  function move(row, target, after, focus) {
+  async function move(row, target, after, focus) {
+    if (savingNodeOrder) return;
     const visible = rows().map(group => group.dataset.nodeHost);
     const host = row.dataset.nodeHost;
     const destination = target.dataset.nodeHost;
@@ -1581,13 +2117,25 @@ function initNodeOrdering() {
     const visibleHosts = new Set(visible);
     const pending = visible.values();
     const order = [...groups.keys()].map(key => visibleHosts.has(key) ? pending.next().value : key);
+    savingNodeOrder = true;
     try {
       const ids = order.flatMap(key => groups.get(key).map(({node}) => node.id));
-      localStorage.setItem(nodeOrderKey(), JSON.stringify(ids));
-    } catch {
-      toast(t("nodeOrderStorageUnavailable"), true);
+      const {display, conflict} = await request("node-display", {
+        operation: "order", order: ids, orderVersion: nodeDisplay?.orderVersion ?? 0,
+      });
+      acceptNodeDisplay(display);
+      if (conflict) {
+        refreshNodeTests();
+        toast(t("nodeOrderConflict"), true);
+        return;
+      }
+    } catch (error) {
+      toast(`${t("nodeOrderStorageUnavailable")} ${errorText(error)}`, true);
       return;
+    } finally {
+      savingNodeOrder = false;
     }
+    if (tab !== "nodes") return;
     renderTable();
     const moved = rows().find(group => group.dataset.nodeHost === host);
     if (focus && moved) $("[data-node-order]", moved)?.focus();
@@ -2283,17 +2831,16 @@ async function testNode(id) {
   if (activeNodeTests.has(id)) return false;
   const entries = state.entries.filter(entry => entry.nodeId === id);
   if (!entries.length) return false;
-  const startedAt = Date.now();
-  const {configRevision, revision} = state;
+  const {revision} = state;
   activeNodeTests.add(id);
   refreshNodeTests();
   try {
     await Promise.all(entries.map(async entry => {
       try {
-        const result = await request("test", {id: entry.id, revision});
-        saveTestResult(entry.id, {startedAt, at: Date.now(), configRevision, result});
+        const {display} = await request("test", {id: entry.id, revision, record: true});
+        acceptNodeDisplay(display);
       } catch (error) {
-        saveTestResult(entry.id, {startedAt, at: Date.now(), configRevision, error: {code: error.code, detail: error.detail}});
+        toast(errorText(error), true);
       }
     }));
   } finally {
@@ -2656,11 +3203,14 @@ async function initialize() {
   try {
     await withBusy(async () => {
       await localize();
-      token = (await request("session")).token;
+      await renewWorkbenchSession();
       await refresh();
     });
     restorePageScroll(view);
-  } catch (error) { toast(errorText(error), true); }
+  } catch (error) {
+    toast(errorText(error), true);
+  }
+  setTimeout(watchWorkbench, 3000);
   if (token) refreshTerminalPolicy().catch(() => {});
   $("#loading").addEventListener("cancel", event => event.preventDefault());
   $$("[data-close]").forEach(button => button.addEventListener("click", () => $(`#${button.dataset.close}`).close()));
@@ -2676,6 +3226,20 @@ async function initialize() {
   }));
   $("#terminal-policy").addEventListener("click", () => {
     openTerminalPolicyRepair().catch(error => toast(errorText(error), true));
+  });
+  $("#stop-workbench").addEventListener("click", async event => {
+    if (!window.confirm(t("stopWorkbenchConfirm"))) return;
+    const button = event.currentTarget;
+    button.disabled = true;
+    try {
+      await request("stop-workbench", {});
+      workbenchStopped = true;
+      workbenchConnection("workbenchStopped");
+    } catch (error) {
+      toast(errorText(error), true);
+    } finally {
+      button.disabled = false;
+    }
   });
   $("#minimize-terminals").addEventListener("click", async event => {
     const control = event.currentTarget;
@@ -2697,6 +3261,7 @@ async function initialize() {
   $("#browser-toggle").addEventListener("click", () => toggleBrowserDefault().catch(error => toast(errorText(error), true)));
   window.addEventListener("focus", () => {
     if (token && !busyCount) refreshBrowserStatus();
+    if (state?.nodeDisplay) syncNodeDisplay().catch(() => {});
   });
   $("#search").addEventListener("input", () => {
     renderTable();
@@ -2713,10 +3278,6 @@ async function initialize() {
     rememberPageView();
   });
   $("#retry-failed").addEventListener("click", () => retryFailedNodes().catch(error => toast(errorText(error), true)));
-  window.addEventListener("storage", event => {
-    if (state && event.key?.startsWith(`proxy-manager-test:${state.configPath}:`)) refreshNodeTests();
-    if (state && event.key === nodeOrderKey() && tab === "nodes") renderTable();
-  });
   $("#refresh").addEventListener("click", () => withBusy(async () => {
     await Promise.all([refresh(), refreshTerminalPolicy().catch(() => {})]);
   }).catch(error => toast(errorText(error), true)));

@@ -29,7 +29,10 @@ from functools import lru_cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
-from agent_windows import AgentWindows, WINDOW_ARGUMENT_AGENTS, managed_launcher, parse_launch_arguments, window_marker
+from agent_windows import (
+    AgentWindows, WINDOW_ARGUMENT_AGENTS, managed_launcher, parse_launch_arguments, valid_window_emoji,
+    valid_window_icon, window_marker,
+)
 from antigravity_acp import APP_DATA_DIR as ACP_DATA_DIR
 from null_browser import (
     ASSOCSTR_EXECUTABLE, ASSOCSTR_PROGID, NullBrowser, NullBrowserError, is_null_browser, query_association,
@@ -42,6 +45,7 @@ AGENT_ENVIRONMENTS = "agent-environments.json"
 AGENT_SCRIPT_APPS = "agent-script-apps.json"
 AGENT_SCRIPT_DIRECTORY = "startWtByProxyBat"
 NODE_NOTES = "node-notes.json"
+NODE_DISPLAY = "node-display.json"
 PROFILE_DIRECTORY = "agent-profiles"
 LEGACY_PROFILE_BASE = Path(r"D:\AgentProfiles")
 DEFAULT_PROFILE_BASE = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "AgentEnvironmentManager" / PROFILE_DIRECTORY
@@ -400,8 +404,11 @@ class Manager:
         self.fresh_config = False
         self.null_browser = NullBrowser()
         self.upstream_verification = None
+        self.window_composer = None
+        self.window_language = "zh"
         self.agent_windows = AgentWindows(self.root / ".proxy-manager-agent-windows.json",
                                           lambda path, data: atomic_write(path, encode_json(data)), terminal_tab_titles)
+        self.agent_windows.reply_observer = self.notify_agent_reply
         # Complete a file rollback if an earlier save was interrupted.
         if (self.root / JOURNAL).exists():
             record = json.loads((self.root / JOURNAL).read_text("utf-8"))
@@ -639,26 +646,51 @@ class Manager:
             if not self.agent_windows.desktop:
                 raise ManagerError("agent_window_operation_failed")
             return self.agent_windows.minimize_all()
+        if operation == "open-window-directory":
+            identifier = payload.get("id")
+            directory = payload.get("directory")
+            if not isinstance(identifier, str) or not isinstance(directory, str):
+                raise ManagerError("invalid_request")
+            if self.agent_windows.displayed_directory(identifier) != directory:
+                raise ManagerError("agent_window_directory_changed", status=409)
+            path = Path(directory)
+            try:
+                if not path.is_absolute() or not path.is_dir():
+                    raise ManagerError("agent_window_directory_missing", directory, status=404)
+                os.startfile(directory)
+            except OSError as exc:
+                raise ManagerError("folder_open_failed", str(exc)) from exc
+            return {"opened": directory}
         if operation == "rename-window":
             identifier, alias = payload.get("id"), payload.get("alias")
             if not isinstance(identifier, str):
                 raise ManagerError("invalid_request")
             if not isinstance(alias, str) or len(alias) > 80 or any(ord(char) < 32 or ord(char) == 127 for char in alias):
                 raise ManagerError("invalid_agent_window_alias")
+            emoji = payload.get("emoji")
+            if "emoji" in payload and not valid_window_emoji(emoji):
+                raise ManagerError("invalid_agent_window_emoji")
+            icon_image = payload.get("iconImage")
+            if ("iconImage" in payload and not valid_window_icon(icon_image)) or (emoji and icon_image):
+                raise ManagerError("invalid_agent_window_icon")
             try:
-                renamed = self.agent_windows.rename(identifier, alias.strip())
+                renamed = self.agent_windows.rename(identifier, alias.strip(), emoji, icon_image)
             except OSError as exc:
                 raise ManagerError("agent_window_alias_failed", str(exc)) from exc
             if not renamed:
                 raise ManagerError("agent_window_closed", status=404)
             return {"alias": alias.strip()}
-        if operation == "focus-window":
+        if operation in ("focus-window", "compose-window", "view-window-reply"):
             identifier = payload.get("id")
-            if not isinstance(identifier, str):
+            if not isinstance(identifier, str) or not re.fullmatch(r"[0-9a-f]{32}", identifier):
                 raise ManagerError("invalid_request")
             focused = self.agent_windows.focus(identifier, self.summon_agent_window)
             if focused is None:
                 raise ManagerError("agent_window_closed", status=404)
+            if operation == "compose-window":
+                self.open_window_composer(identifier, payload)
+            elif operation == "view-window-reply" and focused:
+                self.agent_windows.acknowledge_reply(identifier)
             return {"focused": focused}
         if operation in ("close-window", "restore-window", "get-window-arguments",
                          "save-window-arguments", "forget-window"):
@@ -738,6 +770,78 @@ class Manager:
             apps = self.agent_script_apps()
         details = self.agent_script_app_details(apps, defaults)
         return {"values": apps, "defaults": defaults, **details, "editorIcon": details["icons"]["editor"]}
+
+    def open_window_composer(self, identifier, payload):
+        row = self.agent_windows.record(identifier)
+        desktop = self.agent_windows.desktop
+        if not row or row.get("closed") or not desktop.owns(row["hwnd"], identifier):
+            raise ManagerError("agent_window_closed", status=404)
+        anchor = [payload.get(key) for key in ("x", "y")]
+        anchor.append(payload.get("below", anchor[1]))
+        if any(type(value) is not int or not -100_000 <= value <= 100_000 for value in anchor):
+            raise ManagerError("invalid_request")
+        message = {"id": identifier, "hwnd": row["hwnd"], "anchor": anchor, "alias": row.get("alias", ""),
+                   "title": row.get("title") or Path(row["file"]).name, "english": payload.get("language") == "en",
+                   "emoji": row.get("emoji", "")}
+        image = row.get("iconImage", "")
+        if image and valid_window_icon(image):
+            message.update(emoji="", emojiPreview=image)
+        elif message["emoji"]:
+            preview = payload.get("emojiPreview")
+            if preview and valid_window_icon(preview):
+                message["emojiPreview"] = preview
+        self.window_language = "en" if message["english"] else "zh"
+        self.send_window_composer(message)
+
+    def notify_agent_reply(self, identifier):
+        row = self.agent_windows.record(identifier)
+        if not row or row.get("closed"):
+            return
+        try:
+            self.send_window_composer({
+                "notification": "reply", "id": identifier, "hwnd": row["hwnd"],
+                "title": row.get("alias") or row.get("title") or Path(row["file"]).stem,
+                "emoji": row.get("emoji", ""), "iconImage": row.get("iconImage", ""),
+                "english": self.window_language == "en",
+            })
+        except ManagerError:
+            pass  # The unread state is still available in the workbench.
+
+    def send_window_composer(self, message):
+        with LOCK:
+            try:
+                if not self.window_composer or self.window_composer.poll() is not None:
+                    self.agent_windows.clear_drafts()
+                    python = Path(sys.executable).with_name("pythonw.exe")
+                    layout = self.root / ".proxy-manager-composer-layout.json"
+                    self.window_composer = subprocess.Popen([str(python), str(ROOT / "wt_composer.py"), str(layout)],
+                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                        creationflags=NO_WINDOW)
+                    threading.Thread(target=self.watch_composer_drafts, args=(self.window_composer,),
+                                     daemon=True, name="workbench-composer-drafts").start()
+                self.window_composer.stdin.write(encode_json(message).replace(b"\n", b" ") + b"\n")
+                self.window_composer.stdin.flush()
+            except OSError as exc:
+                raise ManagerError("agent_window_operation_failed", str(exc)) from exc
+
+    def watch_composer_drafts(self, process):
+        try:
+            with process.stdout:
+                for line in process.stdout:
+                    try:
+                        update = json.loads(line)
+                    except (ValueError, UnicodeError):
+                        continue
+                    if not isinstance(update, dict) or not isinstance(update.get("id"), str) or type(update.get("draft")) is not bool:
+                        continue
+                    with LOCK:
+                        if self.window_composer is not process:
+                            return
+                        self.agent_windows.set_draft(update["id"], update["draft"])
+        finally:
+            with LOCK:
+                if self.window_composer is process:
+                    self.agent_windows.clear_drafts()
 
     def summon_agent_window(self, identifier, hwnd):
         try:
@@ -894,6 +998,7 @@ class Manager:
                 environment["PROXY_DESK_AGENT_WINDOW"] = identifier
                 environment["PROXY_DESK_AGENT_WINDOW_LABEL"] = path.stem
                 environment["PROXY_DESK_AGENT_WINDOW_STATE"] = str(checkpoint)
+                environment["PROXY_DESK_REPLY_PYTHON"] = str(Path(sys.executable).with_name("python.exe"))
                 environment["PROXY_DESK_AGENT_WINDOW_RESTORE"] = json.dumps(launch_settings, ensure_ascii=False)
             environment["PROXY_DESK_AGENT_SCRIPT"] = str(wrapper or path)
             # Expand the path in a quoted CMD argument with delayed expansion disabled.
@@ -2240,6 +2345,99 @@ print(json.dumps(selected))
         results.sort(key=lambda item: item[:3], reverse=True)
         return [record for _, _, _, record in results[:30]]
 
+    def node_display(self):
+        try:
+            data = json.loads((self.root / NODE_DISPLAY).read_text("utf-8"))
+        except FileNotFoundError:
+            return {"version": 0, "orderVersion": 0, "order": None, "tests": {}}
+        if (not isinstance(data, dict) or type(data.get("version")) is not int
+                or type(data.get("orderVersion")) is not int or not isinstance(data.get("tests"), dict)
+                or (data.get("order") is not None and not isinstance(data["order"], list))):
+            raise ManagerError("node_display_invalid")
+        return data
+
+    @staticmethod
+    def normalize_node_test(record):
+        if not isinstance(record, dict):
+            return None
+        at = record.get("at")
+        started = record.get("startedAt", at)
+        if (type(at) is not int or type(started) is not int
+                or not 0 < started <= at <= time.time_ns() // 1_000_000 + 300_000):
+            return None
+        clean = {"at": at, "startedAt": started}
+        revision = record.get("configRevision")
+        if isinstance(revision, str) and re.fullmatch(r"[0-9a-f]{64}", revision):
+            clean["configRevision"] = revision
+
+        def text_fields(source, names):
+            return {name: source[name][:4000] for name in names if isinstance(source.get(name), str)}
+
+        if isinstance(error := record.get("error"), dict):
+            clean["error"] = text_fields(error, ("code", "detail"))
+        elif isinstance(result := record.get("result"), dict):
+            safe_result = text_fields(result, ("location", "locationError"))
+            addresses = set()
+            for kind in ("SOCKS", "HTTP"):
+                probe = result.get(kind)
+                if isinstance(probe, dict) and isinstance(probe.get("ok"), bool):
+                    fields = text_fields(probe, ("ip", "expected", "error"))
+                    if fields.get("ip"):
+                        addresses.add(fields["ip"])
+                    fields["ok"] = probe["ok"]
+                    latency = probe.get("latencyMs")
+                    if type(latency) is int and latency >= 0:
+                        fields["latencyMs"] = latency
+                    safe_result[kind] = fields
+            if not ("SOCKS" in safe_result or "HTTP" in safe_result):
+                return None
+            if isinstance(locations := result.get("locations"), dict):
+                safe_result["locations"] = {ip: text_fields(locations[ip], ("location", "error"))
+                                            for ip in addresses if isinstance(locations.get(ip), dict)}
+            clean["result"] = safe_result
+        else:
+            return None
+        return clean
+
+    def update_node_display(self, payload):
+        operation = payload.get("operation")
+        if operation not in ("order", "import", "test"):
+            raise ManagerError("invalid_request")
+        with LOCK:
+            data = self.node_display()
+            if operation == "order" and payload.get("orderVersion") != data["orderVersion"]:
+                return {"conflict": True, "display": data}
+            model = self.model()
+            before = copy.deepcopy(data)
+            if operation == "order" or (operation == "import" and data["order"] is None):
+                order = payload.get("order")
+                if isinstance(order, list):
+                    allowed = {node["id"] for node in model["nodes"]}
+                    filtered = list(dict.fromkeys(node for node in order if isinstance(node, str) and node in allowed))
+                    if filtered or operation == "order":
+                        data["order"] = filtered
+                        if filtered != before["order"]:
+                            data["orderVersion"] += 1
+            if operation in ("import", "test") and isinstance(tests := payload.get("tests"), dict):
+                allowed = {entry["id"] for entry in model["entries"]}
+                for entry_id in allowed.intersection(tests):
+                    record = self.normalize_node_test(tests[entry_id])
+                    previous = data["tests"].get(entry_id)
+                    if record and (not previous or (record["startedAt"], record["at"]) >
+                                   (previous["startedAt"], previous["at"])):
+                        data["tests"][entry_id] = record
+            if data != before:
+                data["version"] += 1
+                atomic_write(self.root / NODE_DISPLAY, encode_json(data))
+            return {"display": data}
+
+    def config_fingerprint(self):
+        fingerprint = hashlib.sha256((self.root / CONFIG).read_bytes())
+        core_file = self.root / CORE_PATH_FILE
+        if core_file.is_file():
+            fingerprint.update(core_file.read_bytes())
+        return fingerprint.hexdigest()
+
     def state(self):
         with LOCK:
             result = self.model()
@@ -2259,10 +2457,6 @@ print(json.dumps(selected))
             port = server.get("port")
             record_host = "127.0.0.1" if host.casefold() == "localhost" else normalized_ip(host) or host
             history = self.upstream_test_records().get(host_port(record_host, port)) if host else None
-            fingerprint = hashlib.sha256((self.root / CONFIG).read_bytes())
-            core_file = self.root / CORE_PATH_FILE
-            if core_file.is_file():
-                fingerprint.update(core_file.read_bytes())
             result.update(revision=self.revision(), status=self.runtime(), backups=self.backup_list(),
                           configPath=str(self.root / CONFIG), corePath=str(self.core), agentScriptGeneration=True,
                           needsSetup=not result["nodes"] and (self.fresh_config or not self.core.is_file()),
@@ -2273,8 +2467,9 @@ print(json.dumps(selected))
                           suggestedAgentHomes=suggested, agentDirectoryPicker=True, agentLaunchersOnly=True,
                           agentScriptActions=True, agentScriptDelete=True, agentWindows=bool(self.agent_windows.desktop),
                           agentWindowAliases=True, agentWindowRecovery=True, agentWindowArguments=True,
+                          agentWindowDirectoryLinks=True,
                           nodeWorkspace=True, nodeDetails=True,
-                          configRevision=fingerprint.hexdigest())
+                          configRevision=self.config_fingerprint(), nodeDisplay=True)
         try:
             apps = self.agent_script_app_details(self.agent_script_apps(), self.agent_script_defaults())
         except (ManagerError, OSError):
@@ -2310,6 +2505,22 @@ print(json.dumps(selected))
                 # Do not claim the currently saved config is a previous working version.
                 # The UI exposes backups; restoration is explicit and independently validated.
                 raise ManagerError("apply_failed", f"{exc.detail}\nBackup: {snapshot}") from exc
+
+    def record_node_test(self, payload):
+        started = time.time_ns() // 1_000_000
+        with LOCK:
+            self.check_revision(payload.get("revision"))
+            entry = self.choose(self.model()["entries"], payload.get("id"))
+            fingerprint = self.config_fingerprint()
+        try:
+            record = {"result": self.test_entry(payload)}
+        except ManagerError as error:
+            record = {"error": {"code": error.code, "detail": error.detail}}
+        record.update(startedAt=started, at=time.time_ns() // 1_000_000, configRevision=fingerprint)
+        with LOCK:
+            self.check_revision(payload.get("revision"))
+            display = self.update_node_display({"operation": "test", "tests": {entry["id"]: record}})
+        return display
 
     def test_entry(self, payload):
         with LOCK:
@@ -2370,6 +2581,8 @@ print(json.dumps(selected))
 class LocalServer(ThreadingHTTPServer):
     # Windows SO_REUSEADDR can allow a second process to bind the same port.
     allow_reuse_address = False
+    managed = False
+    stop_requested = False
 
     def server_bind(self):
         if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
@@ -2389,12 +2602,12 @@ class Handler(BaseHTTPRequestHandler):
         # Never log bodies, credentials, or security tokens.
         pass
 
-    def send(self, status, data, content_type="application/json; charset=utf-8"):
+    def send(self, status, data, content_type="application/json; charset=utf-8", cache="no-store"):
         body = encode_json(data) if isinstance(data, (dict, list)) else data
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
+        self.send_header("Cache-Control", cache)
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; object-src 'none'; frame-ancestors 'none'; base-uri 'none'")
         try:
@@ -2414,11 +2627,19 @@ class Handler(BaseHTTPRequestHandler):
             url = urlsplit(self.path)
             path = url.path
             if path == "/api/health":
-                return self.send(200, {"app": "socks2vless-manager", "root": str(self.server.manager.root)})
+                return self.send(200, {"app": "socks2vless-manager", "root": str(self.server.manager.root),
+                                       "pid": os.getpid()})
             if path == "/api/state":
                 return self.send(200, self.server.manager.state())
+            if path == "/api/node-display":
+                display = self.server.manager.node_display()
+                since = parse_qs(url.query).get("since", [""])[0]
+                return self.send(200, {} if since == str(display["version"]) else {"display": display})
+            if path == "/static/fonts/noto-emoji-18.ttf":
+                return self.send(200, (ROOT / "static/fonts/noto-emoji-18.ttf").read_bytes(),
+                                 "font/ttf", "public, max-age=86400")
             if path == "/api/session":
-                return self.send(200, {"token": self.server.token})
+                return self.send(200, {"token": self.server.token, "managed": self.server.managed})
             if path == "/api/agent-windows":
                 supplied = parse_qs(url.query).get("token", [""])[0]
                 if not secrets.compare_digest(supplied.encode("utf-8"), self.server.token.encode("ascii")):
@@ -2441,6 +2662,7 @@ class Handler(BaseHTTPRequestHandler):
                      "/help/en": ("help/en.html", "text/html; charset=utf-8"),
                      "/static/css/help.css": ("static/css/help.css", "text/css; charset=utf-8")}
             files["/static/img/ai-environment-manager.ico"] = ("static/img/ai-environment-manager.ico", "image/x-icon")
+            files["/static/emoji-catalog.json"] = ("static/emoji-catalog.json", "application/json; charset=utf-8")
             for image in ("claude-code", "codex", "gemini", "antigravity", "region-flags", "ai-environment-manager"):
                 name = f"static/img/{image}.png"
                 files[f"/{name}"] = (name, "image/png")
@@ -2500,6 +2722,12 @@ class Handler(BaseHTTPRequestHandler):
                 raise ManagerError("invalid_request")
             action = urlsplit(self.path).path.removeprefix("/api/")
             manager = self.server.manager
+            if action == "stop-workbench" and self.server.managed:
+                with LOCK:
+                    self.server.stop_requested = True
+                    self.send(200, {"stopped": True})
+                    self.server.shutdown()
+                return
             if action == "parse":
                 result = parse_node_line(payload.get("line", ""))
             elif action == "open-folder":
@@ -2517,7 +2745,9 @@ class Handler(BaseHTTPRequestHandler):
             elif action == "restore":
                 result = manager.restore(payload)
             elif action == "test":
-                result = manager.test_entry(payload)
+                result = manager.record_node_test(payload) if payload.get("record") is True else manager.test_entry(payload)
+            elif action == "node-display" and payload.get("operation") in ("order", "import"):
+                result = manager.update_node_display(payload)
             elif action == "generate-agent-script":
                 result = manager.generate_agent_script(payload)
             elif action == "agent-environment":
@@ -2565,14 +2795,17 @@ def set_launcher_console_brand():
             user32.SendMessageW(window, 0x0080, kind, handle)  # WM_SETICON
 
 
-def ensure_launcher_shortcut():
+def ensure_launcher_shortcut(background=False):
     launcher = ROOT / "z-run-proxy-manager.bat"
+    target = Path(sys.executable).with_name("pythonw.exe") if background else launcher
     shortcut = ROOT / f"{PRODUCT_NAME}.lnk"
-    if not launcher.is_file() or not PRODUCT_ICON.is_file():
+    if not target.is_file() or not PRODUCT_ICON.is_file():
         return
     paths = {
         "shortcut": shortcut,
-        "target": launcher,
+        "target": target,
+        "arguments": subprocess.list2cmdline([str(ROOT / "workbench_launcher.py")]) if background else "",
+        "legacyTarget": launcher,
         "directory": ROOT,
         "iconLocation": f"{PRODUCT_ICON},0",
         "description": PRODUCT_NAME,
@@ -2582,17 +2815,37 @@ def ensure_launcher_shortcut():
 $ErrorActionPreference = 'Stop'
 $shell = New-Object -ComObject WScript.Shell
 $link = $shell.CreateShortcut($shortcut)
-if ((Test-Path -LiteralPath $shortcut) -and $link.Description -ne $description -and $link.TargetPath -ne $target) {
+if ((Test-Path -LiteralPath $shortcut) -and $link.Description -ne $description -and $link.TargetPath -ne $legacyTarget) {
     return
 }
-if ($link.TargetPath -ne $target -or $link.WorkingDirectory -ne $directory -or $link.IconLocation -ne $iconLocation) {
+if ($link.TargetPath -ne $target -or $link.Arguments -ne $arguments -or $link.WorkingDirectory -ne $directory -or $link.IconLocation -ne $iconLocation) {
     $link.TargetPath = $target
+    $link.Arguments = $arguments
     $link.WorkingDirectory = $directory
     $link.IconLocation = $iconLocation
     $link.Description = $description
     $link.Save()
 }
 """, timeout=5)
+
+
+def watch_launcher(server, pid):
+    from agent_windows import WindowsDesktop
+    from workbench_launcher import wait
+
+    desktop = WindowsDesktop()
+    parent = desktop.open_process(0x00100000, False, pid)  # SYNCHRONIZE
+    if not parent:
+        raise SystemExit("Workbench launcher exited before the server started.")
+
+    def monitor():
+        try:
+            if wait(parent, 0xffffffff) == 0:
+                server.shutdown()
+        finally:
+            desktop.close_handle(parent)
+
+    threading.Thread(target=monitor, daemon=True).start()
 
 
 def main():
@@ -2605,17 +2858,21 @@ def main():
     parser.add_argument("--xray", type=Path)
     parser.add_argument("--profile-base", type=Path)
     parser.add_argument("--no-browser", action="store_true")
+    parser.add_argument("--launcher-pid", type=int, help=argparse.SUPPRESS)
     args = parser.parse_args()
     selected_root = args.root.resolve()
-    if selected_root == ROOT and os.environ.get("PROXY_DESK_LAUNCHER_CONSOLE") == "1":
+    if selected_root == ROOT and args.port == DEFAULT_PORT and (
+            args.launcher_pid or os.environ.get("PROXY_DESK_LAUNCHER_CONSOLE") == "1"):
         try:
-            ensure_launcher_shortcut()
+            ensure_launcher_shortcut(background=bool(args.launcher_pid))
         except ManagerError:
             print(f"{PRODUCT_NAME}启动快捷方式创建失败。", flush=True)
     url = f"http://127.0.0.1:{args.port}/"
     try:
         server = LocalServer(("127.0.0.1", args.port), Handler)
     except OSError:
+        if args.launcher_pid:
+            raise SystemExit(f"Unable to bind workbench port {args.port}.")
         # Reuse only this application serving this exact directory.
         import urllib.request
         try:
@@ -2640,15 +2897,20 @@ def main():
         raise
     server.manager = manager
     server.token = secrets.token_urlsafe(32)
+    server.managed = bool(args.launcher_pid)
     print(f"{PRODUCT_NAME}: {url}\nConfig: {manager.root / CONFIG}\nCtrl+C to stop the manager (Xray keeps running).", flush=True)
     if not args.no_browser:
         open_workbench_url(url)
     try:
+        if args.launcher_pid:
+            watch_launcher(server, args.launcher_pid)
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
         server.server_close()
+    if server.stop_requested:
+        raise SystemExit(73)
 
 
 if __name__ == "__main__":

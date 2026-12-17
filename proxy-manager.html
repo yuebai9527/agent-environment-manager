@@ -18,12 +18,15 @@
       <a id="help-link" class="nav-button help-link" href="/help" data-icon="help" data-i18n="helpGuide"></a>
     </nav>
     <div class="folder-shortcuts">
+      <button type="button" id="unread-window-replies" class="hidden" data-icon="note"></button>
       <button type="button" id="minimize-terminals" data-icon="minimize" data-i18n="minimizeTerminals" disabled></button>
       <button type="button" id="terminal-policy" data-icon="shield" data-i18n="repairTerminalPolicy"></button>
+      <button type="button" id="stop-workbench" class="hidden" data-icon="power" data-i18n="stopWorkbench"></button>
     </div>
     <div class="sidebar-bottom"><span class="local-mark">127.0.0.1</span><p data-i18n="localOnly"></p><label for="language" data-i18n="language"></label><select id="language"><option value="zh">简体中文</option><option value="en">English</option></select></div>
   </aside>
   <main>
+    <div id="workbench-connection" class="notice pending-notice hidden" role="status"></div>
     <div id="pending" class="notice pending-notice hidden"><span role="status" data-i18n="pendingNotice"></span></div>
     <header class="workspace-header">
       <h1 data-i18n="title">Agent环境管理器</h1>
@@ -124,9 +127,32 @@
       <button type="button" class="icon-button" data-pin-window-panel aria-pressed="false"></button>
       <button type="button" class="icon-button" data-close-window-panel></button>
     </header>
+    <input class="script-window-search" type="search" autocomplete="off" spellcheck="false">
     <div class="script-windows-list"></div>
     <form class="script-window-editor hidden">
       <label><span data-i18n="agentWindowAlias"></span><input name="alias" maxlength="80" autocomplete="off" data-placeholder="agentWindowAliasPlaceholder"></label>
+      <div class="script-window-emoji-editor">
+        <label><span class="script-window-emoji-caption"><span data-i18n="agentWindowEmoji"></span><span role="status" class="script-window-emoji-draft hidden" data-i18n="agentWindowEmoji.unsaved"></span></span><input name="emoji" maxlength="64" autocomplete="off" spellcheck="false" data-placeholder="agentWindowEmojiPlaceholder"></label>
+        <div class="script-window-emoji-presets" role="group"></div>
+        <button type="button" class="secondary" data-window-emoji-toggle aria-expanded="false" data-i18n="agentWindowEmoji.catalog"></button>
+        <div class="script-window-image-tools">
+          <img class="script-window-image-preview hidden" alt="">
+          <input name="iconFile" type="file" class="hidden" accept="image/png,image/jpeg,image/webp,image/gif,image/bmp">
+          <button type="button" class="secondary" data-window-icon-upload data-i18n="agentWindowIconUpload"></button>
+        </div>
+        <div class="script-window-emoji-picker hidden">
+          <div class="script-window-emoji-filters">
+            <input name="emojiSearch" type="search" autocomplete="off" data-placeholder="agentWindowEmoji.search">
+            <select name="emojiGroup"></select>
+          </div>
+          <div class="script-window-emoji-grid"></div>
+          <div class="script-window-emoji-pages">
+            <button type="button" class="secondary" data-emoji-page="-1" data-i18n="agentWindowEmoji.previous"></button>
+            <span role="status"></span>
+            <button type="button" class="secondary" data-emoji-page="1" data-i18n="agentWindowEmoji.next"></button>
+          </div>
+        </div>
+      </div>
       <p class="form-note script-window-args-hint hidden" data-i18n="agentWindowArgumentsHint"></p>
       <p class="form-error" role="alert"></p>
       <div class="script-window-editor-actions">
@@ -135,6 +161,7 @@
       </div>
     </form>
     <code class="script-window-path"></code>
+    <button type="button" class="script-window-resize"></button>
   </section></template>
   <dialog id="loading" class="loading hidden" aria-live="polite"><div class="spinner"></div><p data-i18n="loading"></p></dialog>
 

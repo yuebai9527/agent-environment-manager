@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 from contextlib import closing
+import base64
 import ctypes
 from ctypes import wintypes
+from functools import lru_cache
 import json
 import ntpath
 import os
@@ -18,6 +20,41 @@ import uuid
 def window_marker(identifier):
     return f"ProxyDesk-Agent-{identifier}"
 
+COMPOSER_TARGET_PROPERTY = "ProxyDesk-Composer-Target"
+COMPOSER_SELECTED_PROPERTY = "ProxyDesk-Composer-Selected"
+
+EMOJI_BASE = r"[\u00a9\u00ae\u203c\u2049\u2122\u2139\u2194-\u21ff\u2300-\u23ff\u25aa-\u27ff\u2934\u2935\u2b00-\u2bff\u3030\u303d\u3297\u3299\U0001f000-\U0001f1e5\U0001f200-\U0001faff]"
+EMOJI_PART = EMOJI_BASE + r"\ufe0f?[\U0001f3fb-\U0001f3ff]?"
+WINDOW_EMOJI = re.compile(
+    rf"(?:{EMOJI_PART}(?:\u200d{EMOJI_PART})*|[\U0001f1e6-\U0001f1ff]{{2}}|[#*0-9]\ufe0f?\u20e3|"
+    r"\U0001f3f4[\U000e0061-\U000e007a]+\U000e007f)"
+)
+
+
+@lru_cache(maxsize=1)
+def catalog_emoji():
+    path = Path(__file__).with_name("static") / "emoji-catalog.json"
+    try:
+        groups = json.loads(path.read_text("utf-8"))["groups"]
+    except (OSError, ValueError, KeyError):
+        return frozenset()
+    return frozenset(record[0] for rows in groups.values() for record in rows)
+
+
+def valid_window_emoji(value):
+    return isinstance(value, str) and (not value or len(value) <= 32 and
+                                      (value in catalog_emoji() or bool(WINDOW_EMOJI.fullmatch(value))))
+
+
+def valid_window_icon(value):
+    if not isinstance(value, str) or (value and len(value) != 8536):
+        return False
+    if not value:
+        return True
+    try:
+        return len(base64.b64decode(value, validate=True)) == 6400
+    except ValueError:
+        return False
 
 WINDOW_ARGUMENT_AGENTS = {"codex", "claude", "gemini", "antigravity"}
 SESSION_UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.I)
@@ -250,6 +287,10 @@ class AgentWindows:
         self.condition = threading.Condition()
         self.pending = {}
         self.managed = {}
+        self.drafts = set()
+        self.reply_observer = None
+        self.raw_foreground = None
+        self.raw_foreground_since = 0.0
         self.last_active = None
         self.needs_write = False
         self.snapshot = []
@@ -291,7 +332,7 @@ class AgentWindows:
                    "profile": profile, "stateToken": state_token or identifier, "arguments": ""}
             if restoring:
                 row.update(alias=previous.get("alias", ""), started=previous["started"])
-                for key in ("title", "cwd", "arguments", "argumentCwd"):
+                for key in ("title", "cwd", "arguments", "argumentCwd", "emoji", "iconImage", "replyAt", "replySeenAt"):
                     if key in previous:
                         row[key] = previous[key]
             self.pending[identifier] = (row, time.monotonic() + 15, handle)
@@ -326,6 +367,13 @@ class AgentWindows:
             row = self.managed.get(identifier)
             return row.copy() if row else None
 
+    def displayed_directory(self, identifier):
+        with self.condition:
+            for row in self.snapshot:
+                if row["id"] == identifier:
+                    return row.get("agentCwd") or row.get("cwd")
+        return None
+
     def save_arguments(self, identifier, value, profile):
         with self.condition:
             previous = self.managed.get(identifier)
@@ -348,6 +396,7 @@ class AgentWindows:
                 return False
             self.write(self.registry, [item for key, item in self.managed.items() if key != identifier])
             del self.managed[identifier]
+            self.drafts.discard(identifier)
             self.directory_cache.pop(identifier, None)
             if self.last_active == identifier:
                 self.last_active = None
@@ -360,6 +409,7 @@ class AgentWindows:
         if isinstance(token, str) and re.fullmatch(r"[0-9a-f]{32}", token):
             try:
                 self.state_path(token).unlink(missing_ok=True)
+                self.state_path(token).with_suffix(".reply.json").unlink(missing_ok=True)
             except OSError:
                 pass
 
@@ -431,16 +481,41 @@ class AgentWindows:
             self.version += 1
             self.condition.notify_all()
 
-    def rename(self, identifier, alias):
+    def set_draft(self, identifier, present):
+        with self.condition:
+            if identifier not in self.managed:
+                return
+            if present:
+                self.drafts.add(identifier)
+            else:
+                self.drafts.discard(identifier)
+            self.publish([dict(row, draft=present) if row["id"] == identifier else row for row in self.snapshot])
+
+    def clear_drafts(self):
+        with self.condition:
+            if self.drafts:
+                self.drafts.clear()
+                self.publish([dict(row, draft=False) for row in self.snapshot])
+
+    def rename(self, identifier, alias, emoji=None, icon_image=None):
         with self.condition:
             row = self.managed.get(identifier)
             if not row or not (row.get("closed") or self.desktop.owns(row["hwnd"], identifier)):
                 return False
-            if row.get("alias", "") != alias:
-                updated = dict(row, alias=alias)
+            if icon_image:
+                emoji = ""
+            elif emoji:
+                icon_image = ""
+            changes = {"alias": alias}
+            if emoji is not None:
+                changes["emoji"] = emoji
+            if icon_image is not None:
+                changes["iconImage"] = icon_image
+            if any(row.get(key, "") != value for key, value in changes.items()):
+                updated = dict(row, **changes)
                 self.write(self.registry, [updated if key == identifier else item for key, item in self.managed.items()])
                 self.managed[identifier] = updated
-                self.publish([dict(item, alias=alias) if item["id"] == identifier else item for item in self.snapshot])
+                self.publish([dict(item, **changes) if item["id"] == identifier else item for item in self.snapshot])
             return True
 
     def focus(self, identifier, summon):
@@ -477,8 +552,43 @@ class AgentWindows:
                 self.last_active = identifier
                 break
 
+    def managed_foreground(self, hwnd):
+        if hwnd:
+            target = self.desktop.get_property(hwnd, COMPOSER_TARGET_PROPERTY)
+            if target:
+                for identifier, row in self.managed.items():
+                    if row["hwnd"] == target and not row.get("closed") and self.desktop.owns(target, identifier):
+                        return target
+        return hwnd
+
+    def composing(self, hwnd):
+        editor = self.desktop.get_property(hwnd, COMPOSER_SELECTED_PROPERTY)
+        return bool(editor and self.desktop.get_property(editor, COMPOSER_TARGET_PROPERTY) == hwnd)
+
+    def read_reply(self, row):
+        token = row.get("stateToken", row["id"])
+        if not isinstance(token, str) or not re.fullmatch(r"[0-9a-f]{32}", token):
+            return 0
+        path = self.state_path(token).with_suffix(".reply.json")
+        try:
+            if path.stat().st_size > 1024:
+                return 0
+            data = json.loads(path.read_text("utf-8"))
+            at = data.get("at") if isinstance(data, dict) else None
+            return at if type(at) is int and 0 < at <= time.time_ns() // 1_000_000 + 300_000 else 0
+        except (OSError, ValueError):
+            return 0
+
+    def acknowledge_reply(self, identifier):
+        with self.condition:
+            row = self.managed.get(identifier)
+            if row and row.get("replyAt", 0) > row.get("replySeenAt", 0):
+                row["replySeenAt"] = row["replyAt"]
+                self.needs_write = True
+                self.publish([dict(item, unreadReply=False) if item["id"] == identifier else item for item in self.snapshot])
+
     def watch(self):
-        receive, hooks = self.desktop.hooks(self.remember_foreground)
+        receive, hooks = self.desktop.hooks(lambda hwnd: self.remember_foreground(self.managed_foreground(hwnd)))
         try:
             while not self.closed:
                 self.scan()
@@ -490,6 +600,7 @@ class AgentWindows:
                 self.cancel(identifier)
 
     def scan(self):
+        replies = []
         with self.condition:
             pending = list(self.pending)
             tracked = [row["hwnd"] for row in self.managed.values() if not row.get("closed")]
@@ -517,7 +628,11 @@ class AgentWindows:
                 elif now >= deadline:
                     self.cancel(identifier)
                     self.remove_checkpoint(row)
-            foreground = self.desktop.active_window()
+            raw_foreground = self.desktop.active_window()
+            if raw_foreground != self.raw_foreground:
+                self.raw_foreground = raw_foreground
+                self.raw_foreground_since = now
+            foreground = self.managed_foreground(raw_foreground)
             self.remember_foreground(foreground)
             current = []
             for identifier, row in list(self.managed.items()):
@@ -525,6 +640,15 @@ class AgentWindows:
                 if not row.get("closed"):
                     token = row.get("stateToken", identifier)
                     updates = self.shell_state(token) if isinstance(token, str) and re.fullmatch(r"[0-9a-f]{32}", token) else {}
+                    reply_at = self.read_reply(row)
+                    if reply_at > row.get("replyAt", 0):
+                        updates["replyAt"] = reply_at
+                        if raw_foreground != hwnd or self.composing(hwnd):
+                            replies.append(identifier)
+                    latest_reply = max(reply_at, row.get("replyAt", 0))
+                    if (raw_foreground == hwnd and now - self.raw_foreground_since >= 0.6 and not self.composing(hwnd)
+                            and latest_reply > row.get("replySeenAt", 0)):
+                        updates["replySeenAt"] = latest_reply
                     if self.desktop.owns(hwnd, identifier):
                         title = titles.get(hwnd, "")
                         if title and window_marker(identifier) not in title:
@@ -539,8 +663,13 @@ class AgentWindows:
                 title = row.get("title") or row["file"].replace("\\", "/").rsplit("/", 1)[-1]
                 closed = bool(row.get("closed"))
                 current.append({key: row[key] for key in ("id", "file", "started")} | {
-                    "title": title, "alias": row.get("alias", ""),
+                    "title": title, "alias": row.get("alias", ""), "emoji": row.get("emoji", ""),
+                    "iconImage": row.get("iconImage", ""),
                     "foreground": not closed and hwnd == foreground, "lastActive": identifier == self.last_active,
+                    "composing": not closed and self.composing(hwnd),
+                    "draft": identifier in self.drafts,
+                    "replyAt": row.get("replyAt", 0),
+                    "unreadReply": row.get("replyAt", 0) > row.get("replySeenAt", 0),
                     "closed": closed, "cwd": row.get("cwd", ""), "agentCwd": self.agent_directory(identifier, row, now),
                     "arguments": row.get("arguments", ""),
                     "canEditArguments": bool(row.get("profile") and row["profile"][0] in WINDOW_ARGUMENT_AGENTS),
@@ -560,3 +689,6 @@ class AgentWindows:
                         if row.get("closed"):
                             self.remove_checkpoint(row)
             self.publish(current)
+        if self.reply_observer:
+            for identifier in replies:
+                self.reply_observer(identifier)
