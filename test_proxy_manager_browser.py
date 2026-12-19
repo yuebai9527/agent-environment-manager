@@ -13,6 +13,7 @@ import socket
 import tempfile
 import time
 import urllib.request
+import uuid
 from urllib.parse import urlsplit
 
 
@@ -81,6 +82,150 @@ class CDP:
         self.wait(f"!document.querySelector({json.dumps(selector)}).matches(':open')")
 
 
+def verify_taskbar_status(page):
+    assert page.evaluate("""(() => {
+      const link = document.querySelector('link[rel="icon"]');
+      const paint = rows => { taskbarStatus.update(rows); return link.href; };
+      const active = {workState:'working'};
+      const replied = {workState:'done', unreadReply:true};
+      const closed = {...replied, closed:true};
+      const attention = {workState:'attention'};
+      const unknown = {workState:'unknown'};
+      try {
+        const idle = paint([]);
+        const working = paint([active]);
+        const mixed = paint([active, replied]);
+        const done = paint([replied]);
+        const alert = paint([attention, replied]);
+        const check = paint([unknown]);
+        taskbarStatus.disconnected();
+        const offline = link.href;
+        const icons = [working, mixed, done, alert, check, offline];
+        const counts = taskbarCounts([active, replied, closed, attention, unknown]);
+        return icons.every(href => href.startsWith('data:image/png')) &&
+          new Set(icons).size === icons.length && counts.unread === 1 && counts.working === 1 &&
+          counts.attention === 1 && counts.unknown === 1 && paint([closed]) === idle &&
+          paint([{workState:'done'}]) === done && paint([{unreadReply:true}]) === done &&
+          paint([active, attention, replied]) !== alert && paint([active, unknown]) === working &&
+          paint(Array(9).fill(replied)) !== paint(Array(10).fill(replied)) &&
+          paint(Array(10).fill(replied)) === paint(Array(15).fill(replied));
+      } finally { taskbarStatus.update(scriptWindows.rows()); }
+    })()""")
+    assert page.evaluate("""(async () => {
+      const link = document.querySelector('link[rel="icon"]');
+      const active = {workState:'working'}, alert = {workState:'attention'}, reply = {workState:'done'};
+      const sample = async () => {
+        const icons = new Set([link.href]), title = document.title;
+        const watch = new MutationObserver(() => icons.add(link.href));
+        watch.observe(link, {attributes:true, attributeFilter:['href']});
+        await new Promise(resolve => setTimeout(resolve, 1050));
+        watch.disconnect();
+        return title === document.title ? icons.size : 0;
+      };
+      try {
+        taskbarStatus.update([active, active]);
+        if (await sample() < 2) return false;
+        taskbarStatus.update([active, alert, reply]);
+        if (await sample() < 2) return false;
+        taskbarStatus.update([{...active, closed:true}, alert, reply]);
+        if (await sample() !== 1) return false;
+        taskbarStatus.update([active]);
+        taskbarStatus.disconnected();
+        return await sample() === 1;
+      } finally { taskbarStatus.update(scriptWindows.rows()); }
+    })()""")
+
+
+def verify_message_history(page, root):
+    from wt_messages import MessageHistory
+
+    store = MessageHistory(root)
+    window = {"id": uuid.uuid4().hex, "alias": "History QA"}
+    ids = []
+    try:
+        for i in range(33):
+            mid = store.record(window, f"Question {i}", "sent")
+            ids.append(mid)
+            store.attach(window["id"], {mid: (uuid.uuid4().hex, "codex", f"QA-reply number {i}",
+                                              time.time_ns() // 1_000_000)}, {})
+        with store.connection() as db:
+            db.execute("UPDATE messages SET created=created-86400000 WHERE window=? AND id<=?",
+                       (window["id"], ids[16]))
+            db.execute("UPDATE responses SET created=created-86400000 WHERE turn IN "
+                       "(SELECT turn FROM response_links JOIN messages ON id=message WHERE window=? AND id<=?)",
+                       (window["id"], ids[16]))
+        page.evaluate(f"wtHistory.open('{window['id']}')")
+        page.wait("document.querySelectorAll('.wt-entry').length === 60")
+        assert page.evaluate("!!document.querySelector('#wt-results .wt-markdown')")
+        assert page.evaluate("!document.querySelector('#wt-compose').offsetWidth")
+        page.click("[data-history=density]")
+        page.wait("document.querySelectorAll('.wt-line').length === 60")
+        bottom = "(() => {const l=document.querySelector('#wt-results');return l.scrollHeight-l.clientHeight-l.scrollTop<2})()"
+        assert page.evaluate(bottom)
+        assert page.evaluate("document.querySelectorAll('.wt-day').length === 2")
+        assert page.evaluate("document.querySelector('.wt-turn:last-child').textContent.includes('number 32')")
+        assert page.evaluate("!document.querySelector('.wt-body, .wt-markdown, #wt-page')")
+        assert page.evaluate("""[...document.querySelectorAll('.wt-entry')].every(entry => {
+            const row = entry.getBoundingClientRect();
+            const line = entry.querySelector('.wt-line').getBoundingClientRect();
+            return entry.classList.contains('is-reply') ? line.left === row.left && line.right < row.right :
+              line.right === row.right && line.left > row.left;
+        })""")
+        page.click("[data-history=pin]")
+        page.click('[data-tab="agentEnvironments"]')
+        assert page.evaluate("document.querySelector('#wt-history').classList.contains('hidden')")
+        page.click('[data-tab="nodes"]')
+        page.wait("document.querySelectorAll('.wt-line').length === 60")
+        page.click(".wt-turn:last-child .wt-entry.is-reply .wt-line")
+        page.wait("document.querySelector('.wt-markdown')?.textContent.includes('number 32')")
+        page.evaluate("""(() => {
+          document.querySelector('#wt-results').scrollTop = 55;
+          window.anchorRow = document.querySelector('.wt-turn');
+          window.anchorY = anchorRow.getBoundingClientRect().top;
+        })()""")
+        page.wait("document.querySelectorAll('.wt-line').length === 66")
+        assert page.evaluate("anchorRow.isConnected && Math.abs(anchorRow.getBoundingClientRect().top - anchorY)<2")
+        assert page.evaluate("document.querySelectorAll('.wt-day').length === 2")
+        page.click("[data-history=latest]")
+        assert page.evaluate(bottom)
+        page.click("[data-history=scope]")
+        page.wait("location.hash === '#message-history' && !!document.querySelector('.wt-conversation')")
+        page.click("[data-history=analysis]")
+        page.wait("!!document.querySelector('#wt-detail .wt-markdown')")
+        page.evaluate(f"""(() => {{
+            const select = document.querySelector('#wt-window');
+            select.value = '{window["id"]}';
+            select.dispatchEvent(new Event('change'));
+        }})()""")
+        page.wait("document.querySelector('#wt-counts b')?.textContent === '33'")
+        assert page.evaluate(bottom)
+        assert page.evaluate("document.querySelector('.wt-summary:last-child').getAttribute('aria-current') === 'true'")
+        page.evaluate("document.querySelector('#wt-results').scrollTop = 0")
+        page.wait("document.querySelectorAll('.wt-summary').length === 33")
+        assert page.evaluate("document.querySelector('.wt-summary').textContent.includes('Question 0')")
+        assert page.evaluate("""(() => {
+            const first = document.querySelector('.wt-summary');
+            const sent = first.querySelector('.wt-preview-line:not(.is-reply)').getBoundingClientRect();
+            const reply = first.querySelector('.wt-preview-line.is-reply').getBoundingClientRect();
+            return sent.left > reply.left && sent.right > reply.right;
+        })()""")
+        assert page.evaluate(f"document.querySelector('#wt-window').value === '{window['id']}'")
+        page.evaluate("""(() => {
+            const search = document.querySelector('#wt-query');
+            search.value = 'QAreply 31';
+            search.dispatchEvent(new Event('input'));
+        })()""")
+        page.wait("document.querySelectorAll('.wt-summary').length === 1 && !!document.querySelector('#wt-detail mark')")
+        assert page.evaluate("document.querySelector('#wt-detail').textContent.includes('number 31')")
+        page.click('[data-history="reset"]')
+        page.click('[data-tab="nodes"]')
+        page.click('[data-history="close"]')
+        print("PASS collapsed message rows, continuous history, window scope and reply search")
+    finally:
+        for mid in ids:
+            store.change(mid)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--url", required=True)
@@ -118,6 +263,8 @@ def main():
         page.call("Page.reload", {"ignoreCache": True})
         page.wait("document.querySelector('#node-count')?.textContent === '3' && !document.querySelector('#loading').open")
         assert page.evaluate("document.querySelectorAll('.node-group').length") == 3
+        verify_taskbar_status(page)
+        verify_message_history(page, root)
         assert page.evaluate("[...document.querySelectorAll('.node-number')].map(number => number.textContent).join(',') === '03,02,01'")
         assert page.evaluate("document.querySelector('.copyable-port code').textContent.startsWith('127.0.0.1:')")
         assert page.evaluate("""(() => {
@@ -1101,7 +1248,7 @@ def main():
         page.wait("document.title === 'Agent Environment Manager' && !document.querySelector('#loading').open")
         print("PASS English localization")
         page.evaluate("document.querySelector('#language').value='zh';document.querySelector('#language').dispatchEvent(new Event('change'))")
-        page.wait("document.title === 'AI\u73af\u5883\u7ba1\u7406\u5668' && !document.querySelector('#loading').open")
+        page.wait("document.title === 'Agent\u73af\u5883\u7ba1\u7406\u5668' && !document.querySelector('#loading').open")
         page.click('[data-tab="nodes"]')
         page.call("Emulation.setDeviceMetricsOverride", {"width": 1480, "height": 900, "deviceScaleFactor": 1, "mobile": False})
         page.wait("window.innerWidth === 1480")
@@ -1177,8 +1324,9 @@ def main():
           window.fetch = (url, options) => {{
             if (url === '/api/agent-script' && options?.method === 'POST') {{
               const payload = JSON.parse(options.body);
-              if (payload.operation === 'focus-window') {{
+              if (payload.operation === 'focus-window' || payload.operation === 'compose-window') {{
                 window.qaWindowFocus = payload.id;
+                window.qaRowBounds = payload.rowBounds;
                 return Promise.resolve(new Response(JSON.stringify({{focused: true}})));
               }}
               if (payload.operation === 'run') {{
@@ -1305,6 +1453,7 @@ def main():
         page.evaluate("qaScriptWindows[0].foreground = true; qaPushScriptWindows()")
         page.call("Input.dispatchMouseEvent", {"type": "mouseReleased", **mouse})
         page.wait("window.qaWindowFocus === 'earliest'", seconds=2)
+        assert page.evaluate("qaRowBounds.length === 4 && qaRowBounds[2] > qaRowBounds[0] && qaRowBounds[3] > qaRowBounds[1]")
         page.wait("!!document.querySelector('.is-foreground [data-window-id=recent]')")
         page.evaluate("document.querySelector('[data-window-id=recent]').focus()")
         space = {"key": " ", "code": "Space", "windowsVirtualKeyCode": 32}
@@ -1598,6 +1747,11 @@ def main():
         page.evaluate("sessionStorage.setItem(`proxy-manager-window-panels:${state.configPath}`, qaPanelLayout)")
         page.call("Page.reload", {"ignoreCache": True})
         page.wait("document.querySelectorAll('.script-windows-popup [data-pin-window-panel][aria-pressed=true]').length === 2 && !document.querySelector('#loading').open")
+        for other in ("agentEnvironments", "wtHistory", "backups"):
+            page.click(f'[data-tab="{other}"]')
+            assert page.evaluate("!document.querySelector('.script-windows-popup')")
+        page.click('[data-tab="nodes"]')
+        assert page.evaluate("document.querySelectorAll('.script-windows-popup').length === 2")
         page.click('[data-close-window-panel]')
         assert page.evaluate("document.querySelectorAll('.script-windows-popup').length === 1 && JSON.parse(sessionStorage.getItem(`proxy-manager-window-panels:${state.configPath}`)).length === 1")
         page.click('[data-close-window-panel]')

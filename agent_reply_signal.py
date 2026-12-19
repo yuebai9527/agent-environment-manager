@@ -82,6 +82,10 @@ def record_reply(agent, checkpoint, payload):
     try:
         turn = payload.get("turn_id")
         turn = turn[:100] if isinstance(turn, str) else ""
+        session = (payload.get("session_id") or payload.get("sessionId") or payload.get("thread_id")
+                   or payload.get("conversationId"))
+        if not isinstance(session, str) or not re.fullmatch(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", session):
+            session = ""
         if turn and event.is_file():
             previous = json.loads(event.read_text("utf-8"))
             if isinstance(previous, dict) and previous.get("turn") == turn:
@@ -89,7 +93,7 @@ def record_reply(agent, checkpoint, payload):
         with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", delete=False, dir=event.parent,
                                          prefix=".proxy-manager-reply-") as stream:
             pending = Path(stream.name)
-            json.dump({"at": time.time_ns() // 1_000_000, "turn": turn}, stream)
+            json.dump({"at": time.time_ns() // 1_000_000, "turn": turn, "agent": agent, "session": session}, stream)
         os.replace(pending, event)
     except (OSError, ValueError):
         if pending:

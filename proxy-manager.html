@@ -6,7 +6,10 @@
   <title>Agent环境管理器</title>
   <link rel="icon" href="/static/img/ai-environment-manager.ico" sizes="any">
   <link rel="stylesheet" href="/static/css/proxy-manager.css">
+  <link rel="stylesheet" href="/static/css/wt-messages.css">
   <script defer src="/static/js/proxy-manager.js"></script>
+  <script defer src="/static/js/wt-chat.js"></script>
+  <script defer src="/static/js/wt-messages.js"></script>
 </head>
 <body>
   <aside class="sidebar">
@@ -14,6 +17,7 @@
     <nav aria-label="Navigation">
       <button class="nav-button active" data-tab="nodes" data-icon="network" data-i18n="nodes"></button>
       <button class="nav-button" data-tab="agentEnvironments" data-icon="terminal" data-i18n="agentEnvironments"></button>
+      <button class="nav-button hidden" id="all-wt-messages" data-tab="wtHistory" data-icon="chat" data-i18n="wtHistory"></button>
       <button class="nav-button" data-tab="backups" data-icon="archive" data-i18n="backups"></button>
       <a id="help-link" class="nav-button help-link" href="/help" data-icon="help" data-i18n="helpGuide"></a>
     </nav>
@@ -119,6 +123,100 @@
     <footer><span data-i18n="configFile"></span><code id="config-path"></code><span data-i18n="saveNote"></span></footer>
   </main>
   <div id="toast" role="status" class="toast hidden"></div>
+  <section id="wt-history" class="hidden" aria-labelledby="wt-history-title">
+    <div class="wt-history-header">
+      <span class="wt-logo" aria-hidden="true"></span><strong id="wt-history-title"></strong>
+      <span id="wt-popup-state"></span>
+      <button type="button" data-history="scope" data-icon="chat" data-i18n="wtOpenPage"></button>
+      <button type="button" data-history="pin" class="icon-button" data-icon="pin"></button>
+      <button type="button" data-history="close" class="icon-button" data-icon="close"></button>
+    </div>
+    <div class="wt-filters">
+      <div class="wt-page-only wt-tabs">
+        <button type="button" data-history="threads" data-icon="chat" data-i18n="wtThreads"></button>
+        <button type="button" data-history="analysis" data-icon="search" data-i18n="wtAnalysis"></button>
+      </div>
+      <div class="search-field"><span data-icon="search" aria-hidden="true"></span><input type="search" id="wt-query" maxlength="256" autocomplete="off" data-placeholder="wtSearch"></div>
+      <select id="wt-window" class="wt-page-only"></select>
+      <select id="wt-agent" class="wt-page-only illustrated-select">
+        <button type="button"><selectedcontent></selectedcontent></button>
+        <option value="" data-i18n="wtAllAgents"></option>
+      </select>
+      <select id="wt-period" class="wt-page-only">
+        <option value="0" data-i18n="wtAllTime"></option>
+        <option value="1" data-i18n="wtToday"></option>
+        <option value="7" data-i18n="wtWeek"></option>
+        <option value="30" data-i18n="wtMonth"></option>
+      </select>
+      <select id="wt-mode">
+        <option value="all" data-i18n="wtAll"></option>
+        <option value="replies" data-i18n="wtReplies"></option>
+        <option value="unlinked" data-i18n="wtUnlinked"></option>
+        <option value="favorites" data-i18n="wtFavorites"></option>
+        <option value="images" data-i18n="wtGallery"></option>
+        <option value="attention" data-i18n="wtAttention"></option>
+      </select>
+      <button type="button" class="secondary" data-history="density"></button>
+      <button type="button" class="wt-page-only secondary" data-history="reset" data-icon="restore" data-i18n="wtReset"></button>
+    </div>
+    <div class="wt-content">
+      <aside id="wt-conversations">
+        <input type="search" id="wt-find-chat" data-placeholder="wtFindChat" autocomplete="off">
+        <div id="wt-chat-list"></div>
+      </aside>
+      <div class="wt-browse">
+        <div id="wt-chat-header"></div>
+        <div class="wt-page-only wt-counts" id="wt-counts" role="status"></div>
+        <div id="wt-results" tabindex="0"></div>
+        <section id="wt-compose" class="hidden">
+          <div id="wt-compose-alert" class="hidden" role="alert">
+            <span></span>
+            <button type="button" class="text-button" data-chat="reload" data-i18n="wtReloadDraft"></button>
+            <button type="button" class="icon-button" data-chat="dismiss" data-icon="close"></button>
+          </div>
+          <div id="wt-compose-off" class="hidden">
+            <span></span>
+            <button type="button" class="primary" data-chat="restore" data-icon="power" data-i18n="wtReopen"></button>
+          </div>
+          <div id="wt-compose-on">
+            <div id="wt-draft-images"></div>
+            <textarea id="wt-text" rows="1" maxlength="64000" autocomplete="off" spellcheck="false" disabled></textarea>
+            <div class="wt-compose-bar">
+              <button type="button" class="icon-button" data-chat="files" data-icon="paperclip"></button>
+              <button type="button" class="icon-button" data-chat="paste" data-icon="image"></button>
+              <span id="wt-chat-feedback" role="status"></span>
+              <span id="wt-target-name"></span>
+              <button type="button" class="primary" data-chat="send" data-icon="send" data-i18n="wtSend" disabled></button>
+            </div>
+          </div>
+        </section>
+      </div>
+      <section class="wt-page-only" id="wt-detail"></section>
+    </div>
+    <div class="wt-history-footer">
+      <button type="button" class="wt-latest hidden" data-history="latest" aria-live="polite" aria-atomic="true"></button>
+      <span id="wt-history-note" role="status"></span>
+      <button type="button" class="text-button hidden" data-history="back" data-icon="left" data-i18n="wtBack"></button>
+      <button type="button" class="text-button hidden" data-history="top" data-icon="up" data-i18n="wtTop"></button>
+    </div>
+  </section>
+  <dialog id="wt-viewer" aria-labelledby="wt-viewer-name">
+    <div class="wt-viewer-tools">
+      <span class="wt-logo" aria-hidden="true"></span>
+      <strong id="wt-viewer-name"></strong>
+      <button type="button" data-view="previous" data-icon="left"></button>
+      <span id="wt-image-index"></span>
+      <button type="button" data-view="next" data-icon="right"></button>
+      <button type="button" data-view="out" data-icon="minus"></button>
+      <button type="button" data-view="fit"></button>
+      <button type="button" data-view="in" data-icon="plus"></button>
+      <button type="button" data-view="copy" data-icon="copy"></button>
+      <button type="button" data-view="folder" data-icon="folder"></button>
+      <button type="button" data-view="close" data-icon="close"></button>
+    </div>
+    <div class="wt-image-stage"><img alt="" draggable="false"></div>
+    <div id="wt-viewer-note" role="status"></div>
+  </dialog>
   <div id="tooltip" role="tooltip" class="tooltip" hidden></div>
   <template id="script-windows-template"><section class="script-windows-popup" role="group">
     <header class="script-windows-header">

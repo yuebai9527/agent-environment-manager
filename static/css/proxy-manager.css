@@ -141,6 +141,10 @@ h2 { margin-bottom: 0; font-size: 1.16rem; line-height: 1.35; font-weight: 680; 
 .notice { margin-bottom: 14px; padding: 10px 14px; border: 1px solid #e6cc98; border-radius: 8px; color: var(--warn); background: #fff7e5; font-size: .84rem; }
 .pending-notice { position: sticky; top: 8px; z-index: 5; display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px 12px; padding-block: 7px; box-shadow: var(--shadow); }
 #workbench-connection:not(.hidden) + #pending { position: relative; top: auto; }
+#workbench-connection[data-status="workbenchSlow"] { background: #eff6ff; color: #1e4d86; border-color: #b6cfeb; }
+#workbench-connection:is([data-status="workbenchReconnecting"], [data-status="workbenchStopped"]) {
+  color: #9c2535; border-color: #edb7bf; background: #fff1f2; font-weight: 600;
+}
 .pending-notice span { min-width: 0; }
 .pending-notice button { padding: 5px 9px; white-space: nowrap; }
 
@@ -539,6 +543,8 @@ button.node-number:active { cursor: grabbing; }
   line-height: 1.4;
 }
 .script-window-focus:hover { filter: none; }
+.wt-busy-glyph { display: inline-block; animation: spin 1s linear infinite; }
+@media (prefers-reduced-motion: reduce) { .wt-busy-glyph { animation: none; } }
 .script-window-open { flex: none; width: 26px; height: 26px; padding: 0; background: #d3e3fc; color: #18489e; }
 .script-window-open:hover { background: #bed6fb; }
 .script-window-directory, .script-window-arguments { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: .75rem; }
@@ -578,8 +584,10 @@ button.node-number:active { cursor: grabbing; }
 .script-window-rail .script-window-grip { margin: 0; }
 .script-window-alias {
   flex: none;
-  max-width: min(45%, 11rem);
-  text-wrap: balance;
+  max-width: min(68%, 14rem);
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
   padding: 2px 8px;
   border-radius: 5px;
   color: #fff;
@@ -594,6 +602,93 @@ button.node-number:active { cursor: grabbing; }
 .script-window-terminate { flex: none; width: 26px; height: 26px; color: #8d2641; background: transparent; }
 .script-window-terminate:hover { background: #fae3e8; }
 .script-window-grip { grid-area: 1 / 1 / -1; width: 24px; height: 28px; margin-inline-end: 5px; background: transparent; cursor: grab; }
+/* Per-window activity. Foreground/selection stays visible without competing with task colors. */
+.script-windows-list { container: wt-rows / inline-size; }
+.script-window-row.has-task {
+  --window-background: var(--task-bg);
+  --window-border: var(--task-edge);
+  --window-line: var(--task-edge);
+  --window-line-width: 5px;
+  --window-inset: transparent;
+  background-image: none;
+  animation: none;
+}
+.script-window-row.task-working {
+  --task-bg: #0b284c;
+  --task-edge: #458fff;
+  --task-text: #f2f8ff;
+  --task-detail: #c3dcff;
+  --task-chip: #19477c;
+  --task-chip-text: #cceaff;
+  background-image: linear-gradient(110deg, transparent 29%, #3272ca44 43%, #5ab3ff45 50%, #3272ca44 57%, transparent 71%);
+  background-size: 245% 100%;
+  background-repeat: no-repeat;
+  animation: script-window-foreground-sweep 3.6s linear infinite;
+}
+.script-window-row.task-done {
+  --task-bg: #72edb1;
+  --task-edge: #078056;
+  --task-text: #013c2d;
+  --task-detail: #124d40;
+  --task-chip: #05543f;
+  --task-chip-text: #ebfff4;
+  animation: wt-reply-arrival 1.1s ease-out 2;
+}
+.script-window-row.task-attention {
+  --task-bg: #ffcb67;
+  --task-edge: #aa5c06;
+  --task-text: #4e2900;
+  --task-detail: #613407;
+  --task-chip: #643503;
+  --task-chip-text: #fff2cc;
+  animation: wt-confirm-breathe 3.6s ease-in-out infinite;
+}
+.script-window-row.task-unknown {
+  --task-bg: #475771;
+  --task-edge: #8296b4;
+  --task-text: #fff;
+  --task-detail: #e2ebfa;
+  --task-chip: #e0e9f6;
+  --task-chip-text: #253754;
+}
+@keyframes wt-reply-arrival { 35% { background-color: #afffd3; } }
+@keyframes wt-confirm-breathe { 50% { background-color: #ffac36; } }
+.script-window-row.has-task.is-foreground { --window-inset: transparent; outline: 2px solid var(--task-edge); outline-offset: -2px; }
+.script-window-row.has-task.is-composing { outline: 3px solid var(--task-text); outline-offset: -3px; }
+.script-window-row.has-task .script-window-focus,
+.script-window-row.has-task .script-window-label strong { color: var(--task-text); }
+.script-window-row.has-task :is(.script-window-directory, .script-window-directory strong, .script-window-arguments) {
+  color: var(--task-detail);
+}
+.script-window-row.has-task .script-window-alias,
+.script-window-row.has-task .script-window-status {
+  background: transparent; border-color: currentColor; color: var(--task-text);
+}
+.script-window-row.has-task .script-window-alias { box-shadow: inset 0 0 0 1px currentColor; }
+.script-window-row.has-task:is(.is-foreground, .is-composing) .script-window-status {
+  color: var(--task-bg); background: var(--task-text); border-color: var(--task-text);
+}
+.script-window-row.has-task .icon-button { color: var(--task-text); background: transparent; }
+.script-window-row.has-task .script-window-terminate { color: #86193a; }
+.script-window-row:is(.task-working,.task-unknown) .script-window-terminate { color: #ffb9c6; }
+.script-window-row.has-task .icon-button:hover { color: #123963; background: #fff; }
+.script-window-row.has-task .script-window-terminate:hover { color: #8d2641; background: #ffe3ee; }
+.script-window-work {
+  display: inline-flex; align-items: center; justify-content: center; font-size: .76rem; font-weight: 750;
+  border: 0; padding: 2px 6px; line-height: 1.25; border-radius: 5px; gap: 4px; white-space: nowrap;
+  background: var(--task-chip); color: var(--task-chip-text);
+}
+.script-window-work .icon { width: 14px; height: 14px; stroke-width: 2.7; }
+.task-working .script-window-work .icon { animation: spin 1.6s linear infinite; }
+.task-done .script-window-work .icon { stroke-width: 3.6; }
+.script-window-work time { font-size: .7rem; font-variant-numeric: tabular-nums; font-weight: 550; }
+@container wt-rows (max-width: 420px) {
+  .script-window-work time { display: none; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .script-window-row.has-task, .task-working .script-window-work .icon { animation: none; background-image: none; }
+}
+
 .script-window-grip:active { cursor: grabbing; }
 .script-window-row.is-dragging { opacity: .55; }
 .script-window-row.drop-before { box-shadow: inset 0 3px var(--blue); }

@@ -6,7 +6,7 @@ const escapeHtml = value => String(value ?? "").replace(/[&<>"']/g, c => ({"&":"
 let state = null;
 let messages = {};
 let language = localStorage.getItem("proxy-manager-language") || "zh";
-const TAB_HASHES = {nodes: "#nodes", agentEnvironments: "#agent-environments", backups: "#backups"};
+const TAB_HASHES = {nodes: "#nodes", agentEnvironments: "#agent-environments", wtHistory: "#message-history", backups: "#backups"};
 const tabFromLocation = () => Object.keys(TAB_HASHES).find(key => TAB_HASHES[key] === location.hash) || "nodes";
 let tab = tabFromLocation();
 let token = "";
@@ -15,40 +15,62 @@ let nodeDisplay;
 let nodeMigration = "";
 let savingNodeOrder = false;
 let syncingNodeDisplay = false;
+let workbenchTimer, checkingWorkbench = false;
+let workbenchFailures = 0, sessionNeedsRefresh = false;
 
 function workbenchConnection(key) {
   const notice = $("#workbench-connection");
   notice.textContent = key ? t(key) : "";
+  notice.dataset.status = key || "";
   notice.classList.toggle("hidden", !key);
 }
 
 async function renewWorkbenchSession(signal) {
   const session = await request("session", undefined, signal);
+  if (token && token !== session.token) sessionNeedsRefresh = true;
   token = session.token;
   $("#stop-workbench").classList.toggle("hidden", !session.managed);
 }
 
 async function watchWorkbench() {
+  if (checkingWorkbench) return;
+  checkingWorkbench = true;
+  clearTimeout(workbenchTimer);
   const previous = token;
+  let reached = false;
+  const slow = setTimeout(() => {
+    if (!workbenchStopped && !workbenchFailures) workbenchConnection("workbenchSlow");
+  }, 2500);
   try {
-    await renewWorkbenchSession(AbortSignal.timeout(2000));
-    if (workbenchStopped && previous === token) return;
-    if (!state || previous !== token || !$("#workbench-connection").classList.contains("hidden")) {
+    await renewWorkbenchSession(AbortSignal.timeout(6000));
+    reached = true;
+    workbenchFailures = 0;
+    if (workbenchStopped && previous === token && !sessionNeedsRefresh) return;
+    workbenchStopped = false;
+    // A late heartbeat alone does not invalidate the page or require a system scan.
+    if (!state || sessionNeedsRefresh) {
       if (!Object.keys(messages).length) await localize();
-      if (previous !== token) nodeDisplay = undefined;
-      await refresh({includeBrowser: false});
-      workbenchStopped = false;
-      workbenchConnection();
+      nodeDisplay = undefined;
+      await refresh({includeBrowser: false, signal: AbortSignal.timeout(15000)});
+      sessionNeedsRefresh = false;
       refreshTerminalPolicy().catch(() => {});
     }
+    if (!workbenchStopped) {
+      scriptWindows.connect();
+      workbenchConnection();
+    }
   } catch {
-    workbenchConnection(workbenchStopped ? "workbenchStopped" : "workbenchReconnecting");
+    if (workbenchStopped) workbenchConnection("workbenchStopped");
+    else if (reached) workbenchConnection("workbenchStateRetry");
+    else workbenchConnection(++workbenchFailures === 1 ? "workbenchRetry" : "workbenchReconnecting");
   } finally {
-    if (state?.nodeDisplay && !document.hidden && !savingNodeOrder &&
+    clearTimeout(slow);
+    if (reached && !workbenchStopped && !sessionNeedsRefresh && state?.nodeDisplay && !document.hidden && !savingNodeOrder &&
         !$(".node-group.is-dragging, #node-order-actions:popover-open")) {
       syncNodeDisplay().catch(() => {});
     }
-    setTimeout(watchWorkbench, 3000);
+    checkingWorkbench = false;
+    workbenchTimer = setTimeout(watchWorkbench, document.hidden ? 30000 : workbenchFailures === 1 ? 1000 : 5000);
   }
 }
 let busyCount = 0;
@@ -71,6 +93,19 @@ const NODE_TEST_STATUSES = ["passed", "failed", "incomplete", "stale", "untested
 const nodeFilters = {region: "", status: ""};
 let retestBatch = null;
 const ICONS = {
+  image: '<rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="9" cy="9" r="1.5"/><path d="m3 17 5-4 4 3 5-6 4 5"/>',
+  activity: '<path d="M21 12a9 9 0 1 1-9-9M16 4l2 1m2 3 1 2" />',
+  alert: '<circle cx="12" cy="12" r="9"/><path d="M12 7v6m0 3h.01"/>',
+  send: '<path d="M21 3 3 10l8 3 3 8 7-18ZM11 13 21 3"/>',
+  rows: '<path d="M4 5h16M4 12h16M4 19h16"/>',
+  paperclip: '<path d="m21 11-9 9a6 6 0 0 1-8-9l9-9a4 4 0 0 1 6 6l-9 9a2 2 0 1 1-3-3l8-8"/>',
+  chat: '<path d="M5 4h14a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H9l-5 3v-3a2 2 0 0 1-1-2V6a2 2 0 0 1 2-2ZM7 9h10M7 13h6"/>',
+  star: '<path d="m12 3 2.9 5.9 6.5.9-4.7 4.6 1.1 6.4-5.8-3-5.8 3 1.1-6.4-4.7-4.6 6.5-.9z"/>',
+  quote: '<path d="m10 5-7 7 7 7v-4c7 0 9 1 11 5 0-8-3-11-11-11z"/>',
+  forward: '<path d="m14 5 7 7-7 7v-4c-7 0-9 1-11 5 0-8 3-11 11-11z"/>',
+  left: '<path d="m15 5-7 7 7 7"/>',
+  right: '<path d="m9 5 7 7-7 7"/>',
+  minus: '<path d="M5 12h14"/>',
   network: '<rect x="8" y="3" width="8" height="6" rx="1"/><path d="M12 9v4M5 17v-4h14v4"/><rect x="2" y="17" width="6" height="4" rx="1"/><rect x="16" y="17" width="6" height="4" rx="1"/>',
   archive: '<rect x="3" y="4" width="18" height="5" rx="1"/><path d="M5 9v11h14V9m-9 4h4"/>',
   help: '<circle cx="12" cy="12" r="9"/><path d="M9.5 9a2.5 2.5 0 0 1 5 0c0 2-2.5 2-2.5 4m0 3h.01"/>',
@@ -205,7 +240,7 @@ function initTooltips() {
     if (element.hasAttribute("data-terminal-script")) return;
     target = element;
     const layer = target.closest("dialog") || document.body;
-    const layers = $$(":scope > .script-windows-popup", layer).map(panel => Number(getComputedStyle(panel).zIndex) || 0);
+    const layers = $$(":scope > .script-windows-popup, :scope > #wt-history", layer).map(panel => Number(getComputedStyle(panel).zIndex) || 0);
     tooltip.style.zIndex = String(Math.max(30, ...layers) + 1);
     layer.append(tooltip);
     tooltip.textContent = target.dataset.tooltip;
@@ -253,11 +288,184 @@ function scriptRunLabel(path, count) {
   return count ? `${label} · ${t("scriptWindowCount", {count})}` : label;
 }
 
+// Keep a reply visible after WT's foreground read receipt, until the row is actually visited.
+const hasWindowReply = row => !row.closed && (row.unreadReply || row.workState === "done");
+
+function taskbarCounts(rows) {
+  const counts = {working:0, attention:0, unknown:0, unread:0};
+  for (const row of rows) {
+    if (row.closed) continue;
+    if (hasWindowReply(row)) counts.unread++;
+    if (["working", "attention", "unknown"].includes(row.workState)) counts[row.workState]++;
+  }
+  return counts;
+}
+
+// Chrome's app window uses its page icon for both native icon sizes.
+const taskbarStatus = (() => {
+  const link = $('link[rel="icon"]');
+  const original = link.getAttribute("href");
+  const app = new URLSearchParams(location.search).get("workbench") === "app";
+  // At shorter intervals Chrome coalesces native icon updates and skips frames.
+  const frameCount = 8, frameDelay = 265;
+  let counts, offline = false, lastIcon = "idle:0:0", stopClock;
+  const palette = {
+    working: ["#63eaff","#009df6","#062e65"],
+    done: ["#96ffc0","#1dde86","#024530"],
+    attention: ["#ffe582","#ffa414","#522300"],
+    unknown: ["#dce6f4","#8ca0b9","#243550"],
+    offline: ["#b1bdce","#64758b","#19293f"],
+  };
+
+  function draw(phase, unread, frame) {
+    const canvas = document.createElement("canvas");
+    canvas.width = canvas.height = 96;
+    const ctx = canvas.getContext("2d");
+    if (!ctx?.roundRect) return original;
+    const [light, dark, ink] = palette[phase];
+    const bg = ctx.createLinearGradient(0, 0, 68, 96);
+    bg.addColorStop(0, light);
+    bg.addColorStop(1, dark);
+    ctx.lineCap = ctx.lineJoin = "round";
+    ctx.beginPath();
+    ctx.roundRect(2, 2, 92, 92, 21);
+    ctx.fillStyle = bg;
+    ctx.fill();
+    ctx.strokeStyle = ink;
+    ctx.fillStyle = ink;
+    ctx.save();
+    if (frame !== undefined) {
+      // Keep the symbol and counter still. The two contrasting arcs remain
+      // distinguishable on a 16px taskbar, even with a reply badge.
+      const center = unread ? 34 : 48;
+      ctx.translate(center, center);
+      const angle = (2 * frame / frameCount - .5) * Math.PI;
+      ctx.lineWidth = unread ? 10 : 12;
+      for (const [offset, color] of [[0, ink], [Math.PI, "#fff"]]) {
+        ctx.beginPath();
+        ctx.arc(0, 0, unread ? 23 : 34, angle + offset, angle + offset + Math.PI * .77);
+        ctx.strokeStyle = color;
+        ctx.stroke();
+      }
+      ctx.strokeStyle = ink;
+      if (unread) ctx.scale(.8, .8);
+    } else {
+      ctx.lineWidth = 6;
+      ctx.stroke(new Path2D(unread ? "M10 47V17Q10 9 19 9H53" : "M13 54V23Q13 13 23 13H58"));
+      ctx.beginPath();
+      ctx.roundRect(unread ? 20 : 25, unread ? 20 : 25, 57, 56, 10);
+      ctx.stroke();
+      ctx.translate(unread ? 37 : 54, unread ? 37 : 53);
+      if (unread) ctx.scale(.8,.8);
+    }
+    ctx.lineWidth = 7;
+    if (phase === "working") {
+      ctx.fill(new Path2D("M-9 -15L15 0L-9 15Z"));
+    } else if (phase === "done") {
+      ctx.stroke(new Path2D("M-13 0L-4 9L13 -10"));
+    } else if (phase === "attention") {
+      ctx.stroke(new Path2D("M0 -14V2M0 13v.1"));
+    } else if (phase === "unknown") {
+      ctx.stroke(new Path2D("M-9 -7C-9 -18 10 -18 10 -7C10 0 0 -1 0 4M0 14v.1"));
+    } else {
+      ctx.stroke(new Path2D("M-10 -10L10 10M-10 10L10 -10"));
+    }
+    ctx.restore();
+    if (unread) {
+      const wide = unread > 9;
+      ctx.beginPath();
+      ctx.roundRect(wide ? 29 : 42, 42, wide ? 65 : 52, 52, 26);
+      ctx.fillStyle = "#64ff9e";
+      ctx.fill();
+      ctx.strokeStyle = "#003c2e";
+      ctx.lineWidth = 4;
+      ctx.stroke();
+      ctx.fillStyle = "#002d23";
+      ctx.font = "900 " + (wide ? 34 : 44) + "px Arial, sans-serif";
+      ctx.textAlign = "center";
+      ctx.fillText(wide ? "9+" : String(unread), wide ? 62 : 68, wide ? 80 : 84);
+    }
+    return canvas.toDataURL("image/png");
+  }
+
+  function startClock(tick) {
+    let worker, fallback;
+    function usePageTimer() {
+      worker?.terminate();
+      fallback = setInterval(tick, frameDelay);
+    }
+    try {
+      worker = new Worker("/static/js/taskbar-clock.js");
+      worker.onmessage = () => { tick(); worker.postMessage(frameDelay); };
+      worker.onerror = usePageTimer;
+      worker.postMessage(frameDelay);
+    } catch {
+      usePageTimer();
+    }
+    return () => {
+      if (worker) {
+        worker.onmessage = worker.onerror = null;
+        worker.terminate();
+      }
+      clearInterval(fallback);
+    };
+  }
+
+  function displayIcon(phase, badge, animate) {
+    const key = phase + ":" + badge + ":" + Number(animate);
+    if (lastIcon === key) return;
+    lastIcon = key;
+    stopClock?.();
+    stopClock = undefined;
+    if (!animate) {
+      link.sizes = phase === "idle" ? "any" : "96x96";
+      link.setAttribute("href", phase === "idle" ? original : draw(phase, badge));
+      return;
+    }
+    // Cache just one cycle for this status. WT title changes do not restart it.
+    const frames = [];
+    let frame = 0;
+    function advance() {
+      frames[frame] ??= draw(phase, badge, frame);
+      link.setAttribute("href", frames[frame]);
+      frame = (frame + 1) % frameCount;
+    }
+    link.sizes = "96x96";
+    advance();
+    stopClock = startClock(advance);
+  }
+
+  function paint() {
+    const {working, attention, unknown, unread} = counts || taskbarCounts([]);
+    const phase = offline ? "offline" : attention ? "attention" : working ? "working" :
+      unknown ? "unknown" : unread ? "done" : "idle";
+    const badge = offline ? 0 : Math.min(10, unread);
+    displayIcon(phase, badge, !offline && working > 0);
+    const parts = [t("title") + (app && location.port !== "18765" ? " [" + location.port + "]" : "")];
+    if (app && offline) parts.push(t("taskbarDisconnected"));
+    else if (app && counts) {
+      for (const key of ["attention", "unread", "working", "unknown"]) {
+        if (counts[key]) parts.push(t(key === "unread" ? "taskbarUnread" : "windowTask." + key) + " " + counts[key]);
+      }
+    }
+    const title = parts.join(" · ");
+    if (document.title !== title) document.title = title;
+  }
+  return {
+    update(rows) { counts = taskbarCounts(rows); offline = false; paint(); },
+    disconnected() { offline = true; paint(); },
+    paint,
+  };
+})();
+
 function initScriptWindows() {
   const template = $("#script-windows-template");
-  const panels = new Map();
+  const panelViews = new Map();
+  let panels = new Map(), panelTab;
   let windows = new Map();
-  let preview, active, timer, stream, drag, restored;
+  const index = new Map(), streamIcons = new Map();
+  let deferredDraw = false;
+  let preview, active, timer, stream, streamToken, drag, restored;
   let pendingComposer;
   let activeComposer;
   let composerSequence = 0;
@@ -284,6 +492,10 @@ function initScriptWindows() {
     } catch {
       return "";
     }
+  }
+  function windowSymbol(row) {
+    const image = iconImageUrl(row?.iconImage);
+    return image ? `<img class="script-window-icon-image" src="${image}" alt="" draggable="false">` : escapeHtml(row?.emoji);
   }
   async function readWindowIcon(file) {
     const bitmap = await createImageBitmap(file);
@@ -325,11 +537,41 @@ function initScriptWindows() {
   const controlFor = element => element.closest(".script-launch")?.querySelector("[data-terminal-script]");
   const badgeFor = control => $(".script-window-count", launch(control));
   const unreadControl = $("#unread-window-replies");
-  const unreadWindows = () => [...windows.values()].flat().filter(row => row.unreadReply && !row.closed)
-    .sort((first, second) => second.replyAt - first.replyAt);
+  const unreadWindows = () => [...windows.values()].flat().filter(hasWindowReply)
+    .sort((first, second) => Math.max(second.replyAt || 0, second.workAt || 0) -
+      Math.max(first.replyAt || 0, first.workAt || 0));
+  const taskIcons = {working: "activity", done: "check", attention: "alert", unknown: "help"};
+  let elapsedTimer;
+  function updateWorkTimes() {
+    clearTimeout(elapsedTimer);
+    if (document.hidden) return;
+    const clocks = $$(".script-window-work time");
+    for (const clock of clocks) {
+      const seconds = Math.max(0, Math.floor((Date.now() - Number(clock.dataset.since)) / 1000));
+      const parts = [Math.floor(seconds / 60) % 60, seconds % 60];
+      if (seconds >= 3600) parts.unshift(Math.floor(seconds / 3600));
+      const label = parts.map(n => String(n).padStart(2, "0")).join(":");
+      if (clock.textContent !== label) clock.textContent = label;
+    }
+    if (clocks.length) elapsedTimer = setTimeout(updateWorkTimes, 1000);
+  }
+  function workBadge(row, phase, name) {
+    if (row.closed) return "";
+    const id = escapeHtml(row.id);
+    if (!phase) return row.unreadReply ? '<button type="button" class="script-window-reply" data-view-window-reply="' +
+      id + '"' + tooltipAttributes(t("viewWindowReplyNamed",{name})) + '>' + escapeHtml(t("windowUnreadReply")) + '</button>' : "";
+    const timer = phase === "working" && Number.isSafeInteger(row.workAt) ?
+      '<time data-since="' + row.workAt + '"></time>' : "";
+    const body = icon(taskIcons[phase]) + escapeHtml(t("windowTask." + phase)) + timer;
+    const hint = tooltipAttributes(t("windowTaskHint." + phase, {name}));
+    if (phase === "working") return '<span class="script-window-work"' + hint + '>' + body + '</span>';
+    const attr = phase === "done" ? "data-view-window-reply" : "data-inspect-window";
+    return '<button type="button" class="script-window-work" ' + attr + '="' + id + '"' + hint + '>' + body + '</button>';
+  }
+
   async function viewWindowReply(id) {
     try {
-      const result = await request("agent-script", {operation: "view-window-reply", id});
+      const result = await request("agent-script", {operation: "view-window-reply", id, workAt:index.get(id)?.workAt});
       if (!result.focused) toast(t("agentWindowFlashing"));
     } catch (error) {
       toast(errorText(error), true);
@@ -341,7 +583,7 @@ function initScriptWindows() {
   });
   const columnEdge = control => (control.closest(".entry-files") || control.closest(".script-record")).getBoundingClientRect().left;
   const useBottom = control => innerWidth <= 760 || columnEdge(control) < 262;
-  const storageKey = () => `proxy-manager-window-panels:${state.configPath}`;
+  const storageKey = () => `proxy-manager-window-panels:${state.configPath}${panelTab === "nodes" ? "" : ":" + panelTab}`;
   const orderKey = () => `proxy-manager-window-order:${state.configPath}`;
   const searchText = value => String(value ?? "").normalize("NFKC").toLowerCase().replace(/[\ufe0e\ufe0f]/g, "").replaceAll("\\", "/");
 
@@ -363,7 +605,7 @@ function initScriptWindows() {
     } catch {}
   }
 
-  function syncControls() {
+  function syncControls(changed) {
     const unread = unreadWindows();
     unreadControl.classList.toggle("hidden", !unread.length);
     if (unread.length) {
@@ -371,10 +613,11 @@ function initScriptWindows() {
       unreadControl.dataset.tooltip = t("openNewestWindowReply");
     }
     for (const control of $$("[data-terminal-script]")) {
+      if (changed && !changed.has(scriptWindowKey(control.dataset.id))) continue;
       const badge = badgeFor(control);
       const number = count(control.dataset.id);
       const history = sessions(control.dataset.id).length - number;
-      const newReplies = sessions(control.dataset.id).filter(row => row.unreadReply && !row.closed).length;
+      const newReplies = sessions(control.dataset.id).filter(hasWindowReply).length;
       const panel = panels.get(scriptWindowKey(control.dataset.id));
       badge.textContent = number || (history ? "0" : "");
       badge.hidden = !number && !history;
@@ -499,7 +742,7 @@ function initScriptWindows() {
     requestAnimationFrame(() => finishRowPress(press));
   }
 
-  function draw(panel) {
+  function draw(panel, changed) {
     // Keep the button and its position intact until the in-progress activation ends.
     if (windowDrag?.panel === panel) return;
     if (rowPress?.panel === panel) {
@@ -521,13 +764,20 @@ function initScriptWindows() {
       editor.classList.add("hidden");
     }
     const view = document.createElement("template");
+    const previous = new Map($$("[data-window-record-id]", list).map(row => [row.dataset.windowRecordId, row]));
+    // A title change can also make a row enter or leave the filtered list.
+    if ((previous.size > 1) !== (rows.length > 1)) changed = null;
     view.innerHTML = rows.length ? rows.map(row => {
       const id = escapeHtml(row.id);
+      if (changed instanceof Set && !changed.has(row.id) && previous.has(row.id)) {
+        return `<div data-reuse-id="${id}"></div>`;
+      }
       const composing = !row.closed && row.id === (activeComposer || pendingComposer?.id);
       const status = t(row.closed ? "windowClosed" : composing ? "windowComposing" : row.foreground ? "windowForeground" : "windowBackground");
       const statusClass = row.closed ? " is-closed" :
         row.foreground ? " is-active is-foreground" : row.lastActive ? " is-active is-recent" : "";
       const name = row.alias || row.title;
+      const phase = !row.closed && Object.hasOwn(taskIcons, row.workState) ? row.workState : "";
       const argsEditable = state.agentWindowArguments &&
         (row.canEditArguments || ["claude", "codex", "gemini", "antigravity"].includes(panel.agent));
       const directory = row.agentCwd || row.cwd;
@@ -539,15 +789,14 @@ function initScriptWindows() {
         ? `<button type="button" class="icon-button script-window-directory-button" data-window-directory="${escapeHtml(directory)}"
             aria-label="${escapeHtml(t("openWindowDirectoryNamed", {path: directory}))}"${tooltipAttributes(`${t("openWindowDirectory")}\n${directory}`)}>${icon("folder")}</button>` : "";
       const contents = `
-          <span class="script-window-label"><strong${tooltipAttributes(row.title)}>${escapeHtml(row.title)}</strong>${row.alias ? ` <small class="script-window-alias">${escapeHtml(row.alias)}</small>` : ""}${row.draft ? `<span class="script-window-draft" role="img" aria-label="${escapeHtml(t("windowHasDraft"))}"${tooltipAttributes(t("windowHasDraft"))}></span>` : ""}</span>
+          <span class="script-window-label"><strong${tooltipAttributes(row.title)}>${escapeHtml(row.title).replaceAll("⠋", '<span class="wt-busy-glyph">⠋</span>')}</strong>${row.alias ? ` <small class="script-window-alias"${tooltipAttributes(row.alias)}>${escapeHtml(row.alias)}</small>` : ""}${row.draft ? `<span class="script-window-draft" role="img" aria-label="${escapeHtml(t("windowHasDraft"))}"${tooltipAttributes(t("windowHasDraft"))}></span>` : ""}</span>
           ${directoryText}
           ${row.arguments ? `<code class="script-window-arguments"${tooltipAttributes(row.arguments)}>${escapeHtml(row.arguments)}</code>` : ""}`;
       const open = `<button type="button" class="icon-button script-window-open" data-open-window="${id}" aria-label="${escapeHtml(t("openAgentWindowNamed", {name}))}"${tooltipAttributes(t("openAgentWindow"))}>${icon("power")}</button>`;
       const terminate = `<button type="button" class="icon-button script-window-terminate" data-terminate-window="${id}" aria-label="${escapeHtml(t("closeAgentWindowNamed", {name}))}"${tooltipAttributes(t("closeAgentWindow"))}>${icon("powerOff")}</button>`;
-      const image = iconImageUrl(row.iconImage);
-      const badge = image ? `<span class="script-window-emoji"><img class="script-window-icon-image" src="${image}" alt=""></span>` :
-        row.emoji ? `<span class="script-window-emoji">${escapeHtml(row.emoji)}</span>` : "";
-      return `<div class="script-window-row${statusClass}${composing ? " is-composing" : ""}${directoryButton ? " has-directory-button" : ""}" data-window-record-id="${id}">
+      const symbol = windowSymbol(row);
+      const badge = symbol ? `<span class="script-window-emoji">${symbol}</span>` : "";
+      return `<div class="script-window-row${statusClass}${phase ? " has-task task-" + phase : ""}${composing ? " is-composing" : ""}${directoryButton ? " has-directory-button" : ""}" data-window-record-id="${id}">
         ${badge || rows.length > 1 ? `<div class="script-window-rail">
           ${badge}
           ${rows.length > 1 ? `<button type="button" class="icon-button script-window-grip" data-order-window="${id}" draggable="true" aria-label="${escapeHtml(t("reorderAgentWindow", {name}))}">${icon("grip")}</button>` : ""}
@@ -557,10 +806,11 @@ function initScriptWindows() {
           : `<button type="button" id="${element.id}-window-${id}" class="script-window-focus" data-window-id="${id}"${composing || (!pendingComposer && row.lastActive) ? ' aria-current="true"' : ""}>${contents}</button>`}
         ${directoryButton}
         <div class="script-window-state-labels">
-          ${row.unreadReply && !row.closed ? `<button type="button" class="script-window-reply" data-view-window-reply="${id}"${tooltipAttributes(t("viewWindowReplyNamed", {name}))}>${escapeHtml(t("windowUnreadReply"))}</button>` : ""}
+          ${workBadge(row, phase, name)}
           <span class="script-window-status">${escapeHtml(status)}</span>
         </div>
         <div class="script-window-buttons">
+          ${state.windowMessages ? `<button type="button" class="icon-button wt-message-count" data-history-window="${id}" aria-label="${escapeHtml(t("wtHistoryCount", {count: row.messageCount || 0}))}"${tooltipAttributes(t("wtHistoryCount", {count: row.messageCount || 0}))}>${icon("chat")}${row.messageCount ? `<b>${row.messageCount > 99 ? "99+" : row.messageCount}</b>` : ""}</button>` : ""}
           ${row.closed ? open : state.agentWindowRecovery ? terminate : ""}
           ${state.agentWindowAliases ? `<button type="button" class="icon-button script-window-rename" data-rename-window="${id}" aria-label="${escapeHtml(t("renameAgentWindow", {name}))}"${tooltipAttributes(t("renameAgentWindow", {name}))}>${icon("edit")}</button>` : ""}
           ${argsEditable ? `<button type="button" class="icon-button script-window-rename${row.arguments ? " has-arguments" : ""}" data-edit-window-args="${id}" aria-label="${escapeHtml(t("editAgentWindowArguments"))}"${tooltipAttributes(t("editAgentWindowArguments"))}>${icon("terminal")}</button>` : ""}
@@ -570,8 +820,8 @@ function initScriptWindows() {
     }).join("") : `<p class="script-window-empty" role="status">${escapeHtml(t(terms.length ? "noMatchingScriptWindows" : "noOpenScriptWindows"))}</p>`;
 
     // Keep each row attached so live title updates cannot restart or cancel its state animation.
-    const previous = new Map($$("[data-window-record-id]", list).map(row => [row.dataset.windowRecordId, row]));
     const nextRows = Array.from(view.content.children, next => {
+      if (next.dataset.reuseId) return previous.get(next.dataset.reuseId);
       const current = previous.get(next.dataset.windowRecordId);
       if (!current) return next;
       if (current.className !== next.className) {
@@ -591,6 +841,7 @@ function initScriptWindows() {
       if (list.children[index] !== row) list.insertBefore(row, list.children[index] || null);
     });
     syncKeyboardWindow(panel);
+    if ($(".script-window-work time",list)) updateWorkTimes();
     list.scrollTop = scroll;
     if (focused && document.activeElement !== focused) {
       const replacement = $$("button", list).find(button => Object.entries(focused.dataset)
@@ -598,6 +849,60 @@ function initScriptWindows() {
       (replacement || panel.closeButton).focus({preventScroll: true});
     }
     place(panel);
+  }
+
+  async function activateWindow(row, windowButton, event, opening, quoteId, quoteReply = false) {
+    const id = row.id;
+    if (opening) windowButton.disabled = true;
+    let selection;
+    try {
+      const record = windowButton.closest(".script-window-row");
+      const close = record?.querySelector("[data-terminate-window]");
+      const bounds = (close || windowButton).getBoundingClientRect();
+      const left = event.detail ? event.screenX - event.clientX : window.screenX;
+      const top = event.detail ? event.screenY - event.clientY : window.screenY + window.outerHeight - window.innerHeight;
+      const x = Math.round((left + bounds.right + 7) * devicePixelRatio);
+      const y = Math.round((top + bounds.top) * devicePixelRatio);
+      const rect = (record || windowButton).getBoundingClientRect();
+      const below = Math.round((top + rect.bottom + 7) * devicePixelRatio);
+      const clip = record?.closest(".script-windows-list")?.getBoundingClientRect() || rect;
+      const rowBounds = record && event.detail ? [
+        Math.floor((left + Math.max(rect.left, clip.left)) * devicePixelRatio),
+        Math.floor((top + Math.max(rect.top, clip.top)) * devicePixelRatio),
+        Math.ceil((left + Math.min(rect.right, clip.right)) * devicePixelRatio),
+        Math.ceil((top + Math.min(rect.bottom, clip.bottom)) * devicePixelRatio),
+      ] : undefined;
+      if (!opening) {
+        pendingComposer = selection = {id, sequence: ++composerSequence};
+        panels.forEach(draw);
+        setTimeout(() => {
+          if (pendingComposer !== selection) return;
+          pendingComposer = undefined;
+          panels.forEach(draw);
+        }, 1600);
+      }
+      if (opening) {
+        await request("agent-script", {operation: "restore-window", id});
+        toast(t("agentWindowRestoring"));
+      } else {
+        await wtHistory.flushDraft(id);
+        const previewImage = await emojiPreview(row.emoji);
+        const operation = composerRequest.then(() => {
+          if (selection.sequence !== composerSequence) return;
+          return request("agent-script", {operation: "compose-window", id, workAt:row.workAt, x, y, below, rowBounds, language, quoteId, quoteReply, emojiPreview: previewImage});
+        });
+        composerRequest = operation.catch(() => {});
+        const result = await operation;
+        if (result && selection.sequence === composerSequence && !result.focused) toast(t("agentWindowFlashing"));
+      }
+    } catch (error) {
+      if (selection && pendingComposer === selection) {
+        pendingComposer = undefined;
+        panels.forEach(draw);
+      }
+      toast(errorText(error), true);
+    }
+    finally { if (opening) windowButton.disabled = false; }
   }
 
   function syncKeyboardWindow(panel, scroll = false) {
@@ -1040,6 +1345,20 @@ function initScriptWindows() {
       draw(panel);
     });
     list.addEventListener("click", async event => {
+      const history = event.target.closest("[data-history-window]");
+      if (history) {
+        event.stopPropagation();
+        wtHistory.open(history.dataset.historyWindow, history);
+        return;
+      }
+      const inspect = event.target.closest("[data-inspect-window]");
+      if (inspect) {
+        try {
+          const result = await request("agent-script", {operation:"focus-window", id:inspect.dataset.inspectWindow});
+          if (!result.focused) toast(t("agentWindowFlashing"));
+        } catch (error) { toast(errorText(error), true); }
+        return;
+      }
       const reply = event.target.closest("[data-view-window-reply]");
       if (reply) {
         await viewWindowReply(reply.dataset.viewWindowReply);
@@ -1100,7 +1419,7 @@ function initScriptWindows() {
         const row = sessions(file).find(item => item.id === forget.dataset.forgetWindow);
         if (!row) return;
         pin(panel);
-        openAction(t("forgetAgentWindow"), t(row.closed ? "forgetClosedWindowConfirm" : "forgetOpenWindowConfirm", {name: row.alias || row.title}), async () => {
+        openAction(t("forgetAgentWindow"), t(row.closed ? "forgetClosedWindowConfirm" : "forgetOpenWindowConfirm", {name: row.alias || row.title}) + (row.messageCount ? "\n" + t("wtKeepMessages") : ""), async () => {
           await request("agent-script", {operation: "forget-window", id: row.id});
           windowOrder[panel.key] = (windowOrder[panel.key] || []).filter(id => id !== row.id);
           try { localStorage.setItem(orderKey(), JSON.stringify(windowOrder)); } catch {}
@@ -1126,46 +1445,7 @@ function initScriptWindows() {
       const id = windowButton.dataset.openWindow || windowButton.dataset.windowId;
       const row = sessions(file).find(item => item.id === id);
       if (!row || !!row.closed !== opening) return;
-      if (opening) windowButton.disabled = true;
-      let selection;
-      try {
-        const close = windowButton.closest(".script-window-row").querySelector("[data-terminate-window]");
-        const bounds = (close || windowButton).getBoundingClientRect();
-        const left = event.detail ? event.screenX - event.clientX : window.screenX;
-        const top = event.detail ? event.screenY - event.clientY : window.screenY + window.outerHeight - window.innerHeight;
-        const x = Math.round((left + bounds.right + 7) * devicePixelRatio);
-        const y = Math.round((top + bounds.top) * devicePixelRatio);
-        const below = Math.round((top + windowButton.closest(".script-window-row").getBoundingClientRect().bottom + 7) * devicePixelRatio);
-        if (!opening) {
-          pendingComposer = selection = {id, sequence: ++composerSequence};
-          panels.forEach(draw);
-          setTimeout(() => {
-            if (pendingComposer !== selection) return;
-            pendingComposer = undefined;
-            panels.forEach(draw);
-          }, 1600);
-        }
-        if (opening) {
-          await request("agent-script", {operation: "restore-window", id});
-          toast(t("agentWindowRestoring"));
-        } else {
-          const previewImage = await emojiPreview(row.emoji);
-          const operation = composerRequest.then(() => {
-            if (selection.sequence !== composerSequence) return;
-            return request("agent-script", {operation: "compose-window", id, x, y, below, language, emojiPreview: previewImage});
-          });
-          composerRequest = operation.catch(() => {});
-          const result = await operation;
-          if (result && selection.sequence === composerSequence && !result.focused) toast(t("agentWindowFlashing"));
-        }
-      } catch (error) {
-        if (selection && pendingComposer === selection) {
-          pendingComposer = undefined;
-          panels.forEach(draw);
-        }
-        toast(errorText(error), true);
-      }
-      finally { if (opening) windowButton.disabled = false; }
+      await activateWindow(row, windowButton, event, opening);
     });
     return panel;
   }
@@ -1283,18 +1563,93 @@ function initScriptWindows() {
     panel.resizeEmojiCatalog?.();
   }));
 
-  function connect() {
+  function applyWindowUpdate(event) {
+    const reset = Array.isArray(event) || event.reset;
+    const changedFiles = new Set(), changedRows = new Set();
+    const oldComposer = activeComposer || pendingComposer?.id;
+    let structural = reset, refreshBadges = reset;
+    if (reset) { index.clear(); streamIcons.clear(); }
+    for (const [key, image] of Object.entries(event.icons || {})) streamIcons.set(key, image);
+    for (const id of event.removed || []) {
+      const old = index.get(id);
+      if (old) changedFiles.add(scriptWindowKey(old.file));
+      index.delete(id);
+      structural = refreshBadges = true;
+    }
+    for (const patch of Array.isArray(event) ? event : event.updates) {
+      const old = index.get(patch.id);
+      const row = {...old, ...patch};
+      if ("iconKey" in patch) row.iconImage = streamIcons.get(patch.iconKey) || "";
+      if (!old || old.file !== row.file) {
+        if (old) changedFiles.add(scriptWindowKey(old.file));
+        structural = true;
+      }
+      if (structural || old.closed !== row.closed || hasWindowReply(old) !== hasWindowReply(row)) refreshBadges = true;
+      changedFiles.add(scriptWindowKey(row.file));
+      changedRows.add(row.id);
+      index.set(row.id, row);
+    }
+    const rows = [...index.values()];
+    if (!Array.isArray(event)) rows.sort((a, b) => b.started - a.started || b.id.localeCompare(a.id));
+    activeComposer = rows.find(row => row.composing)?.id;
+    if (activeComposer && activeComposer === pendingComposer?.id) pendingComposer = undefined;
+    windows = new Map();
+    for (const session of rows) {
+      const key = scriptWindowKey(session.file);
+      if (!windows.has(key)) windows.set(key, []);
+      windows.get(key).push(session);
+    }
+    taskbarStatus.update(rows);
+    if (document.hidden) { deferredDraw = true; return; }
+    if (refreshBadges) syncControls(reset ? null : changedFiles);
+    const all = reset || oldComposer !== (activeComposer || pendingComposer?.id);
+    for (const panel of panels.values()) {
+      if (all || changedFiles.has(panel.key)) draw(panel, structural || all ? null : changedRows);
+    }
+    wtHistory.sync();
+  }
+
+  document.addEventListener("visibilitychange", () => {
+    updateWorkTimes();
+    if (!document.hidden && deferredDraw) {
+      deferredDraw = false;
+      syncControls();
+      panels.forEach(draw);
+      wtHistory.sync();
+    }
+  });
+
+  function route() {
     if (!state?.agentWindows) return;
+    if (restored === state.configPath && panelTab === tab) return;
+    hide();
+    for (const panel of panels.values()) {
+      panel.savedScroll = panel.list.scrollTop;
+      panel.element.remove();
+    }
+    active = drag = windowDrag = rowPress = null;
     if (restored !== state.configPath) {
       restored = state.configPath;
-      let saved;
-      try { saved = JSON.parse(sessionStorage.getItem(storageKey())); } catch {}
+      panelViews.clear();
       windowOrder = Object.create(null);
       try {
         for (const [key, order] of Object.entries(JSON.parse(localStorage.getItem(orderKey()) || "{}"))) {
           if (Array.isArray(order)) windowOrder[key] = order;
         }
       } catch {}
+    }
+    panelTab = tab;
+    panels = panelViews.get(tab) || new Map();
+    if (panelViews.has(tab)) {
+      for (const panel of panels.values()) {
+        document.body.append(panel.element);
+        draw(panel);
+        panel.list.scrollTop = panel.savedScroll;
+      }
+    } else {
+      panelViews.set(tab, panels);
+      let saved;
+      try { saved = JSON.parse(sessionStorage.getItem(storageKey())); } catch {}
       for (const item of Array.isArray(saved) ? saved : []) {
         if (typeof item?.file !== "string" || !Number.isFinite(item.left) || !Number.isFinite(item.top) ||
             panels.has(scriptWindowKey(item.file))) continue;
@@ -1302,36 +1657,31 @@ function initScriptWindows() {
           {fixed: true, left: item.left, top: item.top, bottom: !!item.bottom,
             width: item.width, height: item.height, query: typeof item.query === "string" ? item.query : ""}));
       }
-      syncControls();
     }
-    if (stream) return;
-    const events = new EventSource(`/api/agent-windows?token=${encodeURIComponent(token)}`);
+    syncControls();
+  }
+
+  function connect() {
+    if (!state?.agentWindows) return;
+    if (stream && streamToken === token) return;
+    stream?.close();
+    streamToken = token;
+    const events = new EventSource(`/api/agent-windows?token=${encodeURIComponent(token)}&delta=1`);
     stream = events;
-    events.onmessage = event => {
-      windows = new Map();
-      activeComposer = undefined;
-      for (const session of JSON.parse(event.data)) {
-        if (session.composing) {
-          activeComposer = session.id;
-          if (pendingComposer?.id === session.id) pendingComposer = undefined;
-        }
-        const key = scriptWindowKey(session.file);
-        if (!windows.has(key)) windows.set(key, []);
-        windows.get(key).push(session);
-      }
-      syncControls();
-      panels.forEach(draw);
-    };
+    events.onmessage = event => applyWindowUpdate(JSON.parse(event.data));
     events.onerror = () => {
       events.close();
+      if (stream !== events) return;
+      taskbarStatus.disconnected();
       setTimeout(() => {
+        if (stream !== events) return;
         stream = null;
-        connect();
+        if (!workbenchStopped && !workbenchFailures) connect();
       }, 3000);
     };
   }
 
-  return {connect, hide, count, syncControls};
+  return {connect, route, hide, count, syncControls, activateWindow, windowSymbol, rows: () => [...windows.values()].flat()};
 }
 
 const scriptWindows = initScriptWindows();
@@ -1462,14 +1812,16 @@ function errorText(error) {
   return `${t(key)}${error.detail ? `\n${error.detail}` : ""}`;
 }
 
-async function request(path, payload, signal) {
+async function request(path, payload, signal, binary = false) {
   const options = {cache: "no-store", signal};
   if (payload !== undefined) {
+    if (path === "window-messages" && payload.operation === "save-draft" && payload.text.length < 14000) options.keepalive = true;
     options.method = "POST";
     options.headers = {"Content-Type": "application/json", "X-Manager-Token": token};
     options.body = JSON.stringify({revision: state?.revision, ...payload});
   }
   let response = await fetch(`/api/${path}`, options);
+  if (binary && response.ok) return response.blob();
   let result = await response.json();
   // The server rejects stale tokens before running any action.
   // Keep the original payload and revision when renewing a restarted session.
@@ -1477,6 +1829,7 @@ async function request(path, payload, signal) {
     await renewWorkbenchSession();
     options.headers["X-Manager-Token"] = token;
     response = await fetch(`/api/${path}`, options);
+    if (binary && response.ok) return response.blob();
     result = await response.json();
   }
   if (!response.ok) {
@@ -1515,11 +1868,14 @@ function toast(text, error = false) {
 async function localize() {
   messages = await request(`i18n/${language}`);
   document.documentElement.lang = language === "zh" ? "zh-CN" : "en";
-  document.title = t("title");
-  if (new URLSearchParams(location.search).has("workbench") && location.port !== "18765") {
-    document.title += ` [${location.port}]`;
-  }
+  taskbarStatus.paint();
   $$("[data-i18n]").forEach(el => setLabel(el, t(el.dataset.i18n)));
+  // Chromium clones the selected option, including the old language, into selectedcontent.
+  const historyAgent = $("#wt-agent");
+  if (historyAgent.selectedIndex === 0 && supportsOptionGraphics(historyAgent)) {
+    historyAgent.selectedIndex = -1;
+    historyAgent.selectedIndex = 0;
+  }
   const agentSelect = $("#environment-form").elements.agent;
   if (supportsOptionGraphics(agentSelect)) {
     for (const option of agentSelect.options) setOptionGraphic(option, agentLogo(option.value));
@@ -1538,14 +1894,15 @@ async function localize() {
   $("#help-link").href = language === "en" ? "/help/en" : "/help";
 }
 
-async function refresh({includeBrowser = true} = {}) {
-  state = await request("state");
+async function refresh({includeBrowser = true, signal} = {}) {
+  state = await request("state", undefined, signal);
   if (state.nodeDisplay) {
     try { await syncNodeDisplay({renderUpdates: false}); }
     catch { toast(t("nodeDisplayUnavailable"), true); }
   }
   render();
   scriptWindows.connect();
+  $("#all-wt-messages").classList.toggle("hidden", !state.windowMessages);
   if (includeBrowser) await refreshBrowserStatus();
 }
 
@@ -1592,6 +1949,13 @@ function render() {
     if (active) button.setAttribute("aria-current", "page");
     else button.removeAttribute("aria-current");
   });
+  scriptWindows.route();
+  wtHistory.route();
+  if (tab === "wtHistory") {
+    hideTooltip();
+    scriptWindows.hide();
+    return;
+  }
   $("#panel-title").textContent = t(tab);
   $("#panel-caption").textContent = t(`${tab}Description`);
   $("#node-filters").classList.toggle("hidden", tab !== "nodes");
@@ -2059,6 +2423,7 @@ function nodeRows(groups) {
 }
 
 function renderTable() {
+  if (tab === "wtHistory") return;
   hideTooltip();
   scriptWindows.hide();
   const orderActions = $("#node-order-actions");
@@ -2934,6 +3299,7 @@ function showEnvironmentExports(files) {
 }
 
 function renderScriptAppButtons() {
+  wtHistory.refreshLogos();
   for (const control of $$("[data-script-app]")) {
     const field = control.dataset.scriptApp;
     const image = state.scriptAppIcons?.[field] || (field === "editor" ? state.scriptEditorIcon : "");
@@ -3210,7 +3576,10 @@ async function initialize() {
   } catch (error) {
     toast(errorText(error), true);
   }
-  setTimeout(watchWorkbench, 3000);
+  workbenchTimer = setTimeout(watchWorkbench, 5000);
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) watchWorkbench();
+  });
   if (token) refreshTerminalPolicy().catch(() => {});
   $("#loading").addEventListener("cancel", event => event.preventDefault());
   $$("[data-close]").forEach(button => button.addEventListener("click", () => $(`#${button.dataset.close}`).close()));
@@ -3234,6 +3603,7 @@ async function initialize() {
     try {
       await request("stop-workbench", {});
       workbenchStopped = true;
+      taskbarStatus.disconnected();
       workbenchConnection("workbenchStopped");
     } catch (error) {
       toast(errorText(error), true);

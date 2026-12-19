@@ -5,6 +5,7 @@ from contextlib import closing
 import base64
 import ctypes
 from ctypes import wintypes
+import hashlib
 from functools import lru_cache
 import json
 import ntpath
@@ -22,6 +23,96 @@ def window_marker(identifier):
 
 COMPOSER_TARGET_PROPERTY = "ProxyDesk-Composer-Target"
 COMPOSER_SELECTED_PROPERTY = "ProxyDesk-Composer-Selected"
+SPINNER_FRAME = re.compile(r"(?<![\u2800-\u28ff])[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏](?![\u2800-\u28ff])")
+
+
+# Only explicit window status phrases count. A slow operation is not an approval request.
+APPROVAL_TITLE = re.compile(
+    r"(?:^|[|·:：—–]| - )\s*(?:[⚠⏸✋]\ufe0f?\s*)?"
+    r"(?:waiting for (?:your )?(?:approval|confirmation|permission)|"
+    r"(?:approval|permission|confirmation) (?:required|needed)|"
+    r"needs (?:your )?(?:approval|permission|confirmation)|等待(?:用户)?(?:确认|授权|审批)|需要(?:用户)?(?:确认|授权|审批)|待确认)"
+    r"(?=\s*(?:$|[|·:：—–]| - ))", re.I
+)
+
+
+def window_work(row, title, reply_at, now):
+    """Keep task completion independent of focus and automatic chat read receipts."""
+    work = row.get("work") or {}
+    phase = work.get("state")
+    if reply_at > row.get("replyAt", 0) and reply_at >= work.get("at", 0):
+        # A previous turn can finish while another prompt is already queued.
+        # In that case wait for a match to the latest submission.
+        if not work.get("overlap"):
+            return {"state": "done", "at": reply_at}
+    if not title and not phase:
+        return work
+    previous = row.get("title", "")
+    title = title or previous
+    busy = bool(SPINNER_FRAME.search(title))
+    waiting = bool(APPROVAL_TITLE.search(title))
+    if phase in (None, "done"):
+        if waiting and ("work" not in row or not APPROVAL_TITLE.search(previous)):
+            return {"state": "attention", "at": now}
+        if busy and ("work" not in row or not SPINNER_FRAME.search(previous)):
+            return {"state": "working", "at": now}
+        return work
+    if waiting:
+        return dict(work, state="attention")
+    if busy or phase == "attention":
+        if phase == "unknown":
+            if SPINNER_FRAME.search(previous):
+                return work
+            return {"state": "working", "at": now}
+        return dict(work, state="working", quiet=0)
+    if phase == "working":
+        if SPINNER_FRAME.search(previous):
+            return dict(work, quiet=now)
+        # Don't turn a missing spinner, timeout or interruption into a green success.
+        if ((work.get("quiet") and now - work["quiet"] > 8000) or
+                (not work.get("matched") and now - work["at"] > 180_000) or
+                now - work["at"] > 1_800_000):
+            return dict(work, state="unknown")
+    return work
+
+
+def stable_window_title(title):
+    # Keep the busy indicator, but let the browser animate its ten frames.
+    return SPINNER_FRAME.sub("⠋", title)
+
+
+@lru_cache(maxsize=128)
+def icon_key(image):
+    return hashlib.sha256(image.encode("ascii")).hexdigest() if image else ""
+
+
+class WindowStream:
+    """Connection-local state. A reconnect always starts with a complete snapshot."""
+    def __init__(self):
+        self.previous = None
+        self.icons = set()
+
+    def update(self, rows):
+        previous = self.previous or {}
+        current = {row["id"]: row for row in rows}
+        event = {"reset": self.previous is None, "updates": [], "removed": list(previous.keys() - current.keys()),
+                 "icons": {}}
+        for identifier, row in current.items():
+            if row == previous.get(identifier):
+                continue
+            old = previous.get(identifier, {})
+            item = {k: v for k, v in row.items() if k not in old or old[k] != v}
+            item["id"] = identifier
+            if "iconImage" in item:
+                image = item.pop("iconImage")
+                key = icon_key(image) if image and valid_window_icon(image) else ""
+                item["iconKey"] = key
+                if key and key not in self.icons:
+                    event["icons"][key] = image
+                    self.icons.add(key)
+            event["updates"].append(item)
+        self.previous = current
+        return event
 
 EMOJI_BASE = r"[\u00a9\u00ae\u203c\u2049\u2122\u2139\u2194-\u21ff\u2300-\u23ff\u25aa-\u27ff\u2934\u2935\u2b00-\u2bff\u3030\u303d\u3297\u3299\U0001f000-\U0001f1e5\U0001f200-\U0001faff]"
 EMOJI_PART = EMOJI_BASE + r"\ufe0f?[\U0001f3fb-\U0001f3ff]?"
@@ -269,9 +360,26 @@ class WindowsDesktop:
             if event == 0x0003 and hwnd:  # EVENT_SYSTEM_FOREGROUND
                 on_foreground(hwnd)
 
-        hooks = [self.set_hook(event, event, None, receive, 0, 0, 0)
-                 for event in (0x0003, 0x8000, 0x8001, 0x800C)]
+        # Only foreground changes need a desktop-wide hook. In particular, global
+        # NAMECHANGE fires for every unrelated control and terminal spinner frame.
+        hooks = [self.set_hook(0x0003, 0x0003, None, receive, 0, 0, 0)]
         return receive, hooks
+
+    def destruction_hooks(self, handles, receive, installed):
+        pids = set()
+        for hwnd in handles:
+            pid = wintypes.DWORD()
+            if self.window_process(hwnd, ctypes.byref(pid)) and pid.value:
+                pids.add(pid.value)
+        for pid in installed.keys() - pids:
+            self.unhook(installed.pop(pid))
+        for pid in pids - installed.keys():
+            hook = self.set_hook(0x8001, 0x8001, None, receive, pid, 0, 0)
+            if hook:
+                installed[pid] = hook
+
+    def wake(self, thread_id):
+        ctypes.windll.user32.PostThreadMessageW(thread_id, 0, 0, 0)  # WM_NULL
 
     def wait(self, milliseconds):
         self.wait_messages(0, None, False, milliseconds, 0x04FF)  # QS_ALLINPUT
@@ -288,7 +396,10 @@ class AgentWindows:
         self.pending = {}
         self.managed = {}
         self.drafts = set()
+        self.message_counts = {}
         self.reply_observer = None
+        self.history_observer = None
+        self.history_versions = {}
         self.raw_foreground = None
         self.raw_foreground_since = 0.0
         self.last_active = None
@@ -300,6 +411,11 @@ class AgentWindows:
         self.tab_cache = {}
         self.directory_cache = {}
         self.tab_checked = 0
+        self.file_cache = {}
+        self.icon_folder = registry.parent / "data" / "window-icons"
+        self.saved_icons = set()
+        self.title_deadline = None
+        self.title_limit = None
         if self.desktop:
             try:
                 saved = json.loads(registry.read_text("utf-8"))
@@ -310,9 +426,50 @@ class AgentWindows:
                         if "arguments" not in row or "sessionId" in row or "sessionCwd" in row:
                             migrate_launch_arguments(row)
                             self.needs_write = True
+                        key = row.pop("iconKey", "")
+                        if isinstance(key, str) and re.fullmatch(r"[0-9a-f]{64}", key):
+                            try:
+                                image = json.loads((self.icon_folder / (key + ".json")).read_text("utf-8"))
+                                if valid_window_icon(image) and icon_key(image) == key:
+                                    row["iconImage"] = image
+                                    self.saved_icons.add(key)
+                            except (ValueError, OSError):
+                                pass
+                            if not row.get("iconImage"):
+                                row["iconKey"] = key  # Keep the reference if storage is temporarily unavailable.
+                        elif row.get("iconImage") and valid_window_icon(row["iconImage"]):
+                            self.needs_write = True
+                        work = row.get("work")
+                        if work and (not isinstance(work, dict) or
+                                     work.get("state") not in ("working", "done", "unknown", "attention") or
+                                     type(work.get("at")) is not int or
+                                     any(type(work.get(k, 0)) is not int for k in ("message", "quiet"))):
+                            row.pop("work", None)
                         self.managed[row["id"]] = row
             except (OSError, ValueError, TypeError):
                 pass
+
+    def save_registry(self, rows):
+        records = []
+        for original in rows:
+            row = original.copy()
+            image = row.pop("iconImage", "")
+            if image and valid_window_icon(image):
+                key = icon_key(image)
+                if key not in self.saved_icons:
+                    self.icon_folder.mkdir(parents=True, exist_ok=True)
+                    self.write(self.icon_folder / (key + ".json"), image)
+                    self.saved_icons.add(key)
+                row["iconKey"] = key
+            records.append(row)
+        # Commit references only after all required icons are durable.
+        self.write(self.registry, records)
+        self.title_deadline = self.title_limit = None
+        self.needs_write = False
+
+    def wake(self):
+        if self.thread and self.thread.native_id:
+            self.desktop.wake(self.thread.native_id)
 
     def start(self):
         with self.condition:
@@ -337,21 +494,32 @@ class AgentWindows:
                         row[key] = previous[key]
             self.pending[identifier] = (row, time.monotonic() + 15, handle)
         self.start()
+        self.wake()
         return True
 
     def state_path(self, identifier):
         return self.registry.with_name(f".proxy-manager-window-{identifier}.json")
 
-    def shell_state(self, identifier):
-        path = self.state_path(identifier)
+    def checkpoint(self, path, limit):
         try:
-            if path.stat().st_size > 32768:
+            stat = path.stat()
+            if stat.st_size > limit:
                 return {}
+            signature = (stat.st_mtime_ns, stat.st_size, stat.st_ino)
+            cached = self.file_cache.get(path)
+            if cached and cached[0] == signature:
+                return cached[1]
             data = json.loads(path.read_text("utf-8-sig"))
         except (OSError, ValueError):
+            self.file_cache.pop(path, None)
             return {}
         if not isinstance(data, dict):
             return {}
+        self.file_cache[path] = (signature, data)
+        return data
+
+    def shell_state(self, identifier):
+        data = self.checkpoint(self.state_path(identifier), 32768)
         value = data.get("cwd")
         if isinstance(value, str) and PureWindowsPath(value).is_absolute() and "\x00" not in value:
             return {"cwd": value}
@@ -382,7 +550,7 @@ class AgentWindows:
             updated = dict(previous, arguments=value, profile=profile)
             if value != previous.get("arguments"):
                 updated.pop("argumentCwd", None)
-            self.write(self.registry, [updated if key == identifier else item for key, item in self.managed.items()])
+            self.save_registry([updated if key == identifier else item for key, item in self.managed.items()])
             self.managed[identifier] = updated
             self.directory_cache.pop(identifier, None)
             self.publish([dict(item, arguments=value, agentCwd="", canEditArguments=True) if item["id"] == identifier else item
@@ -394,9 +562,10 @@ class AgentWindows:
             row = self.managed.get(identifier)
             if not row or identifier in self.pending:
                 return False
-            self.write(self.registry, [item for key, item in self.managed.items() if key != identifier])
+            self.save_registry([item for key, item in self.managed.items() if key != identifier])
             del self.managed[identifier]
             self.drafts.discard(identifier)
+            self.history_versions.pop(identifier, None)
             self.directory_cache.pop(identifier, None)
             if self.last_active == identifier:
                 self.last_active = None
@@ -407,6 +576,8 @@ class AgentWindows:
     def remove_checkpoint(self, row):
         token = row.get("stateToken")
         if isinstance(token, str) and re.fullmatch(r"[0-9a-f]{32}", token):
+            self.file_cache.pop(self.state_path(token), None)
+            self.file_cache.pop(self.state_path(token).with_suffix(".reply.json"), None)
             try:
                 self.state_path(token).unlink(missing_ok=True)
                 self.state_path(token).with_suffix(".reply.json").unlink(missing_ok=True)
@@ -492,10 +663,24 @@ class AgentWindows:
             self.publish([dict(row, draft=present) if row["id"] == identifier else row for row in self.snapshot])
 
     def clear_drafts(self):
+        self.restore_drafts(set())
+
+    def restore_drafts(self, identifiers):
         with self.condition:
-            if self.drafts:
-                self.drafts.clear()
-                self.publish([dict(row, draft=False) for row in self.snapshot])
+            self.drafts = self.managed.keys() & identifiers
+            self.publish([dict(row, draft=row["id"] in self.drafts) for row in self.snapshot])
+
+    def update_message_counts(self, counts):
+        with self.condition:
+            self.message_counts = counts
+            self.publish([dict(row, messageCount=counts.get(row["id"], 0)) for row in self.snapshot])
+
+    def history_changed(self, identifier):
+        with self.condition:
+            version = self.history_versions.get(identifier, 0) + 1
+            self.history_versions[identifier] = version
+            self.publish([dict(item, historyVersion=version) if item["id"] == identifier else item
+                          for item in self.snapshot])
 
     def rename(self, identifier, alias, emoji=None, icon_image=None):
         with self.condition:
@@ -513,7 +698,9 @@ class AgentWindows:
                 changes["iconImage"] = icon_image
             if any(row.get(key, "") != value for key, value in changes.items()):
                 updated = dict(row, **changes)
-                self.write(self.registry, [updated if key == identifier else item for key, item in self.managed.items()])
+                if icon_image is not None:
+                    updated.pop("iconKey", None)
+                self.save_registry([updated if key == identifier else item for key, item in self.managed.items()])
                 self.managed[identifier] = updated
                 self.publish([dict(item, **changes) if item["id"] == identifier else item for item in self.snapshot])
             return True
@@ -543,7 +730,13 @@ class AgentWindows:
     def close(self):
         with self.condition:
             self.closed = True
+            if self.title_deadline or self.needs_write:
+                try:
+                    self.save_registry(self.managed.values())
+                except OSError:
+                    pass
             self.condition.notify_all()
+            self.wake()
 
     def remember_foreground(self, hwnd):
         # A quick switch back to the browser can happen between scans.
@@ -568,16 +761,80 @@ class AgentWindows:
     def read_reply(self, row):
         token = row.get("stateToken", row["id"])
         if not isinstance(token, str) or not re.fullmatch(r"[0-9a-f]{32}", token):
-            return 0
+            return 0, ""
         path = self.state_path(token).with_suffix(".reply.json")
-        try:
-            if path.stat().st_size > 1024:
-                return 0
-            data = json.loads(path.read_text("utf-8"))
-            at = data.get("at") if isinstance(data, dict) else None
-            return at if type(at) is int and 0 < at <= time.time_ns() // 1_000_000 + 300_000 else 0
-        except (OSError, ValueError):
-            return 0
+        event = self.checkpoint(path, 1024)
+        at = event.get("at")
+        if type(at) is not int or not 0 < at <= time.time_ns() // 1_000_000 + 300_000:
+            return 0, ""
+        session = event.get("session")
+        if (row.get("profile") and row["profile"][0] == event.get("agent")
+                and isinstance(session, str) and SESSION_UUID.fullmatch(session)):
+            return at, session.lower()
+        return at, ""
+
+    @staticmethod
+    def work_fields(row):
+        work = {} if row.get("closed") else row.get("work") or {}
+        return {"workState": work.get("state", ""), "workAt": work.get("at", 0)}
+
+    def set_work(self, row, work):
+        # Caller holds condition. Do not send message IDs, prompts or session IDs to the browser.
+        if row.get("work") == work:
+            return
+        row["work"] = work
+        self.needs_write = True
+        self.publish([dict(item, **self.work_fields(row)) if item["id"] == row["id"] else item
+                      for item in self.snapshot])
+        self.wake()
+
+    def submitted(self, identifier, hwnd, mid, status, started):
+        with self.condition:
+            row = self.managed.get(identifier)
+            if (not row or row.get("closed") or row["hwnd"] != hwnd or
+                    status not in ("sent", "uncertain", "failed") or not row.get("profile")):
+                return
+            previous = row.get("work") or {}
+            if previous.get("message", 0) >= mid:
+                return
+            if status == "failed" and previous.get("state") in ("working", "attention"):
+                return
+            if previous.get("state") == "done" and previous["at"] >= started:
+                return
+            work = {"state": "working" if status == "sent" else "unknown", "at": started, "message": mid}
+            if previous.get("message") and previous.get("state") in ("working", "attention"):
+                work["overlap"] = True
+            self.set_work(row, work)
+
+    def message_progress(self, identifier, mid, phase):
+        with self.condition:
+            row = self.managed.get(identifier)
+            if not row or row.get("closed"):
+                return
+            work = row.get("work") or {}
+            if work.get("message") != mid:
+                return
+            if phase == "done":
+                self.set_work(row, {"state": "done", "at": time.time_ns() // 1_000_000})
+            elif phase == "aborted":
+                self.set_work(row, dict(work, state="unknown", matched=True))
+            elif phase == "waiting" and not work.get("matched"):
+                self.set_work(row, dict(work, state="working", matched=True))
+
+    def terminal_result(self, identifier, original, state):
+        with self.condition:
+            row = self.managed.get(identifier)
+            if (not row or row.get("closed") or any(row.get(k) != original.get(k)
+                    for k in ("work", "stateToken", "profile", "replySession", "arguments"))):
+                return
+            self.set_work(row, {"state": state, "at": time.time_ns() // 1_000_000})
+
+    def acknowledge_work(self, identifier, at):
+        with self.condition:
+            row = self.managed.get(identifier)
+            work = (row or {}).get("work") or {}
+            if work.get("state") == "done" and work["at"] == at:
+                self.set_work(row, {})
 
     def acknowledge_reply(self, identifier):
         with self.condition:
@@ -588,19 +845,35 @@ class AgentWindows:
                 self.publish([dict(item, unreadReply=False) if item["id"] == identifier else item for item in self.snapshot])
 
     def watch(self):
-        receive, hooks = self.desktop.hooks(lambda hwnd: self.remember_foreground(self.managed_foreground(hwnd)))
+        def foreground(hwnd):
+            with self.condition:
+                self.remember_foreground(self.managed_foreground(hwnd))
+        receive, hooks = self.desktop.hooks(foreground)
+        destroyed = {}
+        tracked = None
         try:
             while not self.closed:
                 self.scan()
-                self.desktop.wait(150 if self.pending else 750)
+                with self.condition:
+                    handles = tuple(r["hwnd"] for r in self.managed.values() if not r.get("closed"))
+                    interval = 150 if self.pending else 750 if handles or self.needs_write else 5000
+                if handles != tracked:
+                    self.desktop.destruction_hooks(handles, receive, destroyed)
+                    tracked = handles
+                # Coalesce short bursts of native events into a single scan.
+                earliest = time.monotonic() + .04
+                self.desktop.wait(interval)
+                while not self.closed and time.monotonic() < earliest:
+                    self.desktop.wait(max(1, int((earliest - time.monotonic()) * 1000)))
         finally:
-            for hook in filter(None, hooks):
+            for hook in filter(None, [*hooks, *destroyed.values()]):
                 self.desktop.unhook(hook)
             for identifier in list(self.pending):
                 self.cancel(identifier)
 
     def scan(self):
         replies = []
+        histories = []
         with self.condition:
             pending = list(self.pending)
             tracked = [row["hwnd"] for row in self.managed.values() if not row.get("closed")]
@@ -633,6 +906,7 @@ class AgentWindows:
                 self.raw_foreground = raw_foreground
                 self.raw_foreground_since = now
             foreground = self.managed_foreground(raw_foreground)
+            wall_ms = time.time_ns() // 1_000_000
             self.remember_foreground(foreground)
             current = []
             for identifier, row in list(self.managed.items()):
@@ -640,9 +914,11 @@ class AgentWindows:
                 if not row.get("closed"):
                     token = row.get("stateToken", identifier)
                     updates = self.shell_state(token) if isinstance(token, str) and re.fullmatch(r"[0-9a-f]{32}", token) else {}
-                    reply_at = self.read_reply(row)
+                    reply_at, session = self.read_reply(row)
                     if reply_at > row.get("replyAt", 0):
                         updates["replyAt"] = reply_at
+                        updates["replySession"] = session
+                        histories.append(identifier)
                         if raw_foreground != hwnd or self.composing(hwnd):
                             replies.append(identifier)
                     latest_reply = max(reply_at, row.get("replyAt", 0))
@@ -652,14 +928,27 @@ class AgentWindows:
                     if self.desktop.owns(hwnd, identifier):
                         title = titles.get(hwnd, "")
                         if title and window_marker(identifier) not in title:
-                            updates["title"] = title
+                            updates["title"] = stable_window_title(title)
+                        if row.get("profile"):
+                            work = window_work(row, updates.get("title"), reply_at, wall_ms)
+                            if work != (row.get("work") or {}):
+                                updates["work"] = work
+                                if work.get("quiet") and not work.get("message") and not row.get("work", {}).get("quiet"):
+                                    histories.append(identifier)
                     else:
-                        updates.update(closed=True, hwnd=0)
+                        updates.update(closed=True, hwnd=0, work={})
+                        if identifier not in histories:
+                            histories.append(identifier)
                         if self.last_active == identifier:
                             self.last_active = None
-                    if any(row.get(key) != value for key, value in updates.items()):
+                    changed = {key for key, value in updates.items() if row.get(key) != value}
+                    if changed:
                         row.update(updates)
-                        dirty = True
+                        if changed == {"title"}:
+                            self.title_limit = self.title_limit or now + 30
+                            self.title_deadline = min(now + 1.5, self.title_limit)
+                        else:
+                            dirty = True
                 title = row.get("title") or row["file"].replace("\\", "/").rsplit("/", 1)[-1]
                 closed = bool(row.get("closed"))
                 current.append({key: row[key] for key in ("id", "file", "started")} | {
@@ -667,7 +956,11 @@ class AgentWindows:
                     "iconImage": row.get("iconImage", ""),
                     "foreground": not closed and hwnd == foreground, "lastActive": identifier == self.last_active,
                     "composing": not closed and self.composing(hwnd),
+                    "agent": row["profile"][0] if row.get("profile") else "",
+                    **self.work_fields(row),
                     "draft": identifier in self.drafts,
+                    "messageCount": self.message_counts.get(identifier, 0),
+                    "historyVersion": self.history_versions.get(identifier, 0),
                     "replyAt": row.get("replyAt", 0),
                     "unreadReply": row.get("replyAt", 0) > row.get("replySeenAt", 0),
                     "closed": closed, "cwd": row.get("cwd", ""), "agentCwd": self.agent_directory(identifier, row, now),
@@ -677,10 +970,10 @@ class AgentWindows:
             if self.last_active not in self.managed:
                 self.last_active = None
             current.sort(key=lambda row: (row["started"], row["id"]), reverse=True)
-            self.needs_write = self.needs_write or dirty
+            self.needs_write = self.needs_write or dirty or bool(self.title_deadline and now >= self.title_deadline)
             if self.needs_write:
                 try:
-                    self.write(self.registry, list(self.managed.values()))
+                    self.save_registry(self.managed.values())
                 except OSError:
                     pass  # The in-memory list remains available if the workspace is read-only.
                 else:
@@ -689,6 +982,9 @@ class AgentWindows:
                         if row.get("closed"):
                             self.remove_checkpoint(row)
             self.publish(current)
+        if self.history_observer:
+            for identifier in histories:
+                self.history_observer(identifier)
         if self.reply_observer:
             for identifier in replies:
                 self.reply_observer(identifier)

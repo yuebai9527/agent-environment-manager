@@ -8,13 +8,17 @@ import os
 from pathlib import Path, PureWindowsPath
 import queue
 import re
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import tkinter as tk
 
 from agent_windows import COMPOSER_SELECTED_PROPERTY, COMPOSER_TARGET_PROPERTY, WindowsDesktop
+from wt_attachments import AttachmentStrip
+from wt_messages import MessageHistory
 from wt_toast import COMPOSER_BACKGROUND, COMPOSER_BORDER, COMPOSER_TEXT, EMOJI_SIZE, TerminalToast, emoji_rgb
 
 
@@ -225,11 +229,11 @@ try {
     return image
 
 
-def save_clipboard_screenshot():
+def save_clipboard_screenshot(root):
     image = clipboard_png_bytes()
     if image is None:
         return None
-    directory = Path(tempfile.gettempdir()).resolve() / "AgentEnvironmentManager" / "WT-Screenshots"
+    directory = root / "data" / "screenshots" / time.strftime("%Y-%m-%d")
     directory.mkdir(parents=True, exist_ok=True)
     path = None
     try:
@@ -278,7 +282,88 @@ $hash = [Security.Cryptography.SHA256]::Create()
     return text if result.returncode == 0 and re.fullmatch(r"[A-Za-z0-9+/]{43}=", text) else ""
 
 
-class Composer:
+def valid_submission(text):
+    return (isinstance(text, str) and bool(text.strip()) and len(text) <= 4000
+            and not any(ord(c) < 32 and c != "\n" or ord(c) == 127 for c in text))
+
+
+class TerminalDelivery:
+    """The desktop editor and the inline editor use the same guarded keystrokes."""
+
+    def __init__(self, root, target):
+        self.root = root
+        self.target = target
+        self.desktop = WindowsDesktop()
+
+    def checked_paste(self, hwnd, text):
+        before = pane_signature(hwnd) if self.is_active(hwnd) else ""
+        if not before or not self.is_active(hwnd):
+            return None
+        delivered = self.paste_terminal(hwnd, text, before)
+        if delivered is None and "\n" not in text and self.is_active(hwnd):
+            delivered = send_keys(keys_for(text))
+        return delivered
+
+    def checked_enter(self, hwnd):
+        return (self.is_active(hwnd) and bool(pane_signature(hwnd)) and self.is_active(hwnd)
+                and send_keys([(0, 0x1C, 8), (0, 0x1C, 10)]))
+
+    def deliver(self, text):
+        hwnd = self.target["hwnd"]
+        if not valid_submission(text):
+            return "failed"
+        delivered = self.checked_paste(hwnd, text)
+        if delivered is None:
+            return "failed"
+        if not delivered:
+            return "uncertain"
+        time.sleep(.65)
+        return "sent" if self.checked_enter(hwnd) else "uncertain"
+
+    def owns_target(self):
+        return (self.target and self.desktop.terminal(self.target["hwnd"])
+                and self.desktop.owns(self.target["hwnd"], self.target["id"]))
+
+    def focus_target(self):
+        return self.owns_target() and self.desktop.focus(self.target["hwnd"])
+
+    def is_active(self, hwnd):
+        user = ctypes.windll.user32
+        return (self.owns_target() and self.desktop.active_window() == hwnd
+                and not any(user.GetAsyncKeyState(key) & 0x8000 for key in (16, 17, 18, 91, 92)))
+
+    def paste_terminal(self, hwnd, text, before):
+        ole = ctypes.windll.ole32
+        previous = ctypes.c_void_p()
+        if ole.OleGetClipboard(ctypes.byref(previous)) < 0:
+            return None
+        try:
+            if not self.is_active(hwnd):
+                return None
+            user = ctypes.windll.user32
+            sequence = None
+            try:
+                if not set_clipboard_text(self.root.winfo_id(), text):
+                    return None
+                sequence = user.GetClipboardSequenceNumber()
+                if not self.is_active(hwnd):
+                    return None
+                if not send_keys([(17, 0, 0), (16, 0, 0), (86, 0, 0), (86, 0, 2), (16, 0, 2), (17, 0, 2)]):
+                    return False
+                after = pane_signature(hwnd)
+                if after == before and self.is_active(hwnd):
+                    after = pane_signature(hwnd)
+                return bool(after and after != before)
+            finally:
+                if sequence is None or user.GetClipboardSequenceNumber() == sequence:
+                    ole.OleSetClipboard(previous)
+        finally:
+            if previous:
+                vtable = ctypes.cast(previous, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents
+                ctypes.WINFUNCTYPE(wintypes.ULONG, ctypes.c_void_p)(vtable[2])(previous)
+
+
+class Composer(TerminalDelivery):
     WIDTH = 414
     MIN_WIDTH = 320
     MIN_HEIGHT = 155
@@ -288,6 +373,9 @@ class Composer:
         self.desktop = WindowsDesktop()
         self.commands = queue.SimpleQueue()
         self.drafts = {}
+        self.unsaved_drafts = set()
+        self.draft_timer = self.pointer_timer = None
+        self.draft_deadline = None
         self.target = None
         self.dismiss = None
         self.pending_submit = None
@@ -297,6 +385,9 @@ class Composer:
         self.wrapper = None
         self.pointer = None
         self.layout_path = layout_path
+        self.workspace = layout_path.parent if layout_path else Path(__file__).resolve().parent
+        self.history = MessageHistory(self.workspace)
+        self.submission = None
         self.layouts = self.load_layouts()
         self.layout = {}
         self.gesture = None
@@ -320,6 +411,7 @@ class Composer:
                             spacing1=2, spacing2=3, spacing3=2, font=("Microsoft YaHei UI", 12),
                             fg=text_color, bg="#f6faff", insertbackground=border)
         self.text.pack(fill="both", expand=True, pady=(6, 4))
+        self.attachments = AttachmentStrip(self, surface)
         footer = tk.Frame(surface, bg=background)
         footer.pack(fill="x")
         grip = tk.Canvas(footer, width=19, height=18, bg=background, highlightthickness=0, cursor="size_nw_se")
@@ -345,8 +437,8 @@ class Composer:
         root.bind("<Escape>", lambda _: self.hide())
         root.bind("<Leave>", self.on_leave)
         root.bind("<Enter>", self.on_enter)
+        root.bind("<<WorkbenchCommand>>", self.poll_commands)
         threading.Thread(target=self.read_commands, daemon=True).start()
-        root.after(40, self.poll_commands)
 
     def load_layouts(self):
         if self.layout_path:
@@ -385,28 +477,43 @@ class Composer:
                     pass
 
     def read_commands(self):
-        for line in sys.stdin.buffer:
-            self.commands.put(json.loads(line))
-        self.commands.put(None)
+        try:
+            for line in sys.stdin.buffer:
+                self.commands.put(json.loads(line))
+                self.root.event_generate("<<WorkbenchCommand>>", when="tail")
+        finally:
+            self.commands.put(None)
+            self.root.event_generate("<<WorkbenchCommand>>", when="tail")
 
-    def poll_commands(self):
+    def poll_commands(self, _=None):
         while not self.commands.empty():
             target = self.commands.get()
             if target is None:
+                self.hide(restore=False)
                 self.notification.close_all()
                 self.reply_notification.close_all()
                 self.root.destroy()
                 return
             if target.get("notification") == "reply":
                 self.show_reply_notification(target)
+            elif target.get("notification") == "forget":
+                if self.target and self.target["id"] == target["id"]:
+                    self.hide(restore=False, keep=False)
+                self.drafts.pop(target["id"], None)
+                self.unsaved_drafts.discard(target["id"])
             else:
                 self.show(target)
-        if self.target and not self.busy and not self.gesture:
+
+    def track_pointer(self):
+        self.pointer_timer = None
+        if not self.target or self.busy:
+            return
+        if self.target and not self.busy and not self.gesture and not self.attachments.viewer:
             pointer = self.root.winfo_pointerxy()
-            if self.pointer is not None and pointer != self.pointer and self.dismiss is None:
+            if pointer != self.pointer:
                 self.on_leave(None)
             self.pointer = pointer
-        self.root.after(40, self.poll_commands)
+        self.pointer_timer = self.root.after(40, self.track_pointer)
 
     def show_reply_notification(self, target):
         hwnd, identifier = target["hwnd"], target["id"]
@@ -438,13 +545,6 @@ class Composer:
         if window:
             self.root.after(6000, lambda: self.reply_notification.close(window)
                             if self.reply_notification.handle == window else None)
-
-    def owns_target(self):
-        return (self.target and self.desktop.terminal(self.target["hwnd"])
-                and self.desktop.owns(self.target["hwnd"], self.target["id"]))
-
-    def focus_target(self):
-        return self.owns_target() and self.desktop.focus(self.target["hwnd"])
 
     def show(self, target):
         self.hide(restore=False)
@@ -480,9 +580,26 @@ class Composer:
         self.hint.configure(text=("Enter to send   ·   Shift+Enter for a new line   ·   Esc to close"
                                  if target["english"] else "Enter 发送　·　Shift+Enter 换行　·　Esc 收起"))
         self.text.delete("1.0", "end")
-        draft, caret = self.drafts.get(target["id"], ("", "1.0"))
+        identifier = target["id"]
+        if identifier not in self.unsaved_drafts:
+            try:
+                saved = self.history.draft(identifier)
+                if saved[0]:
+                    self.drafts[identifier] = saved
+                else:
+                    self.drafts.pop(identifier, None)
+            except (OSError, sqlite3.Error):
+                self.hint.configure(text="Draft unavailable" if target["english"] else "读取草稿失败")
+        draft, caret = self.drafts.get(identifier, ("", "1.0"))
         self.text.insert("1.0", draft)
-        self.text.mark_set("insert", caret)
+        self.text.mark_set("insert", caret if re.fullmatch(r"\d+\.\d+", caret) else "end-1c")
+        self.text.edit_reset()
+        quote = target.get("quote")
+        if quote and draft != quote:
+            # A quote never replaces an existing draft and never presses Enter.
+            self.text.insert("end-1c", ("\n" if draft else "") + quote)
+            self.text.mark_set("insert", "end-1c")
+            self.text.edit_separator()
         self.text.configure(height=2)
         self.root.geometry(f"{self.WIDTH}x{self.root.winfo_reqheight()}")
         self.root.deiconify()
@@ -492,16 +609,20 @@ class Composer:
         self.wrapper = user.GetAncestor(self.root.winfo_id(), 2)
         self.desktop.set_property(self.wrapper, COMPOSER_TARGET_PROPERTY, target["hwnd"])
         self.desktop.set_property(target["hwnd"], COMPOSER_SELECTED_PROPERTY, self.wrapper)
+        self.attachments.refresh()
         self.resize()
         self.root.lift()
         self.text.focus_force()
-        self.pointer = self.root.winfo_pointerxy()
+        self.pointer = None if target.get("rowBounds") else self.root.winfo_pointerxy()
+        self.track_pointer()
 
     def resize(self):
         if not self.target or not self.wrapper or self.gesture:
             return
         if "size" in self.layout:
             width, height = self.layout["size"]
+            if self.attachments.paths:
+                height = max(height, self.MIN_HEIGHT + 65)
         else:
             self.root.update_idletasks()
             count = self.text.tk.call(self.text._w, "count", "-update", "-displaylines", "1.0", "end-1c")
@@ -581,13 +702,51 @@ class Composer:
     def text_changed(self, _):
         if self.text.edit_modified():
             self.text.edit_modified(False)
+            self.attachments.schedule()
             self.root.after_idle(self.resize)
+            if self.target and not self.busy:
+                now = time.monotonic()
+                self.draft_deadline = self.draft_deadline or now + 2
+                if self.draft_timer:
+                    self.root.after_cancel(self.draft_timer)
+                delay = max(1, min(600, round((self.draft_deadline - now) * 1000)))
+                self.draft_timer = self.root.after(delay, self.persist_draft)
+
+    def persist_draft(self, keep=True, *, already_cleared=False):
+        if self.draft_timer:
+            self.root.after_cancel(self.draft_timer)
+        self.draft_timer = self.draft_deadline = None
+        if not self.target:
+            return
+        identifier = self.target["id"]
+        previous = self.drafts.get(identifier)
+        text = self.text.get("1.0", "end-1c") if keep else ""
+        current = (text, self.text.index("insert")) if text else None
+        if current == previous and identifier not in self.unsaved_drafts:
+            return
+        if current:
+            self.drafts[identifier] = current
+        else:
+            self.drafts.pop(identifier, None)
+        try:
+            if not already_cleared:
+                self.history.save_draft(identifier, text, current[1] if current else "1.0")
+            self.unsaved_drafts.discard(identifier)
+        except (OSError, sqlite3.Error):
+            # Keep the in-memory copy and try again when the editor is dismissed.
+            self.unsaved_drafts.add(identifier)
+            self.toast("Draft storage unavailable.", "草稿保存失败，请检查本地存储。", tone="warning")
+        if bool(previous) != bool(current) and sys.stdout:
+            try:
+                print(json.dumps({"id": identifier, "draft": bool(current)}), flush=True)
+            except OSError:
+                pass
 
     def paste(self, _):
         paths = clipboard_file_paths()
         if not paths:
             try:
-                screenshot = save_clipboard_screenshot()
+                screenshot = save_clipboard_screenshot(self.workspace)
             except OSError:
                 self.hint.configure(text=("Could not save the clipboard image. Try pasting again."
                                           if self.target["english"] else "无法保存剪贴板里的截图，请重新粘贴。"))
@@ -598,10 +757,41 @@ class Composer:
         value = " ".join(f'"{path}"' if any(char.isspace() for char in path) else path for path in paths)
         if self.text.tag_ranges("sel"):
             self.text.delete("sel.first", "sel.last")
+        # Keep consecutive file pastes distinct, including paths without quotes.
+        if self.text.get("insert-1c", "insert").strip():
+            value = " " + value
+        if self.text.get("insert", "insert+1c").strip():
+            value += " "
         self.text.insert("insert", value)
         return "break"
 
-    def hide(self, restore=True, keep=True):
+    def record_submission(self, status):
+        if not self.submission:
+            return False
+        body, self.submission = self.submission, None
+        try:
+            mid = self.history.record(self.target, body, status)
+        except (OSError, sqlite3.Error, ValueError):
+            self.toast("History unavailable. Check WT before retrying.",
+                       "历史记录保存失败，请先检查终端再决定是否重发。", tone="warning")
+            return False
+        if sys.stdout:
+            try:
+                event = {"id": self.target["id"], "history": True}
+                if self.target.get("hwnd"):
+                    event.update(hwnd=self.target["hwnd"], message=mid, status=status,
+                                 started=self.submission_started)
+                print(json.dumps(event), flush=True)
+            except OSError:
+                pass
+        return True
+
+    def hide(self, restore=True, keep=True, *, already_cleared=False):
+        self.record_submission("uncertain")
+        if self.pointer_timer:
+            self.root.after_cancel(self.pointer_timer)
+            self.pointer_timer = None
+        self.attachments.clear()
         self.end_gesture()
         if self.pending_submit is not None:
             self.root.after_cancel(self.pending_submit)
@@ -611,18 +801,7 @@ class Composer:
             self.root.after_cancel(self.dismiss)
             self.dismiss = None
         if self.target:
-            identifier = self.target["id"]
-            previous = identifier in self.drafts
-            draft = self.text.get("1.0", "end-1c") if keep else ""
-            if draft:
-                self.drafts[identifier] = (draft, self.text.index("insert"))
-            else:
-                self.drafts.pop(identifier, None)
-            if previous != bool(draft) and sys.stdout:
-                try:
-                    print(json.dumps({"id": identifier, "draft": bool(draft)}), flush=True)
-                except OSError:
-                    pass
+            self.persist_draft(keep, already_cleared=already_cleared)
             if restore:
                 self.focus_target()
         if self.wrapper:
@@ -669,13 +848,25 @@ class Composer:
             self.root.after_cancel(self.dismiss)
             self.dismiss = None
 
-    def on_leave(self, _):
+    def pointer_inside(self):
         x, y = self.root.winfo_pointerxy()
+        bounds = self.target.get("rowBounds")
+        if bounds and bounds[0] <= x < bounds[2] and bounds[1] <= y < bounds[3]:
+            return True
         left, top = self.root.winfo_rootx(), self.root.winfo_rooty()
-        if not self.busy and not self.gesture and self.target and (not left - 12 <= x <= left + self.root.winfo_width() + 12 or
-                not top - 12 <= y <= top + self.root.winfo_height() + 12):
+        return (left - 12 <= x <= left + self.root.winfo_width() + 12
+                and top - 12 <= y <= top + self.root.winfo_height() + 12)
+
+    def on_leave(self, _):
+        if not self.target or self.busy or self.gesture or self.attachments.viewer or self.pointer_inside():
             self.on_enter(None)
-            self.dismiss = self.root.after(300, lambda: self.hide(restore=self.desktop.active_window() == self.wrapper))
+        elif self.dismiss is None:
+            self.dismiss = self.root.after(300, self.dismiss_if_outside)
+
+    def dismiss_if_outside(self):
+        self.dismiss = None
+        if self.target and not self.busy and not self.gesture and not self.attachments.viewer and not self.pointer_inside():
+            self.hide(restore=self.desktop.active_window() == self.wrapper)
 
     def fail(self, english, chinese):
         self.root.deiconify()
@@ -686,12 +877,15 @@ class Composer:
 
     def submit(self, _):
         text = self.text.get("1.0", "end-1c")
-        if self.busy or not text.strip():
+        if self.busy or self.attachments.viewer or not text.strip():
             return "break"
-        if len(text) > 4000 or any(ord(char) < 32 and char != "\n" or ord(char) == 127 for char in text):
+        if not valid_submission(text):
             self.fail("Use up to 4,000 printable characters.", "请输入最多 4000 字，支持换行。")
             return "break"
+        self.persist_draft()
         self.busy = True
+        self.submission = text
+        self.submission_started = time.time_ns() // 1_000_000
         self.on_enter(None)
         self.toast_anchor = (self.root.winfo_rootx(), self.root.winfo_rooty(),
                              self.root.winfo_width(), self.root.winfo_height())
@@ -704,17 +898,11 @@ class Composer:
 
     def deliver_to_terminal(self, hwnd, text):
         self.pending_submit = None
-        before = pane_signature(hwnd) if self.is_active(hwnd) else ""
-        if not before or not self.is_active(hwnd):
-            self.toast("Text not sent. Draft kept.", "文字尚未送出，草稿已保留。", tone="warning")
-            self.hide(restore=False)
-            return
-        delivered = self.paste_terminal(hwnd, text, before)
-        if delivered is None and "\n" not in text and self.is_active(hwnd):
-            delivered = send_keys(keys_for(text))
+        delivered = self.checked_paste(hwnd, text)
         if not delivered:
             if delivered is None:
                 self.toast("Text not sent. Draft kept.", "文字尚未送出，草稿已保留。", tone="warning")
+                self.record_submission("failed")
             else:
                 self.toast("Text may be in WT. Check before retrying.",
                            "文字可能已在 WT，请检查后再重试。", tone="warning")
@@ -725,47 +913,14 @@ class Composer:
 
     def submit_to_terminal(self, hwnd):
         self.pending_submit = None
-        if (not self.is_active(hwnd) or not pane_signature(hwnd) or not self.is_active(hwnd)
-                or not send_keys([(0, 0x1C, 8), (0, 0x1C, 10)])):
+        if not self.checked_enter(hwnd):
             self.toast("Text may be in WT. Submission unconfirmed.",
                        "文字可能已在 WT，提交未确认，请检查终端。", tone="warning")
             self.hide(restore=False)
             return
         self.toast("Submit key sent", "已发送提交键", 1400, "sent")
-        self.hide(restore=False, keep=False)
-
-    def is_active(self, hwnd):
-        user = ctypes.windll.user32
-        return (self.owns_target() and self.desktop.active_window() == hwnd
-                and not any(user.GetAsyncKeyState(key) & 0x8000 for key in (16, 17, 18, 91, 92)))
-
-    def paste_terminal(self, hwnd, text, before):
-        ole = ctypes.windll.ole32
-        previous = ctypes.c_void_p()
-        if ole.OleGetClipboard(ctypes.byref(previous)) < 0:
-            return None
-        try:
-            if not self.is_active(hwnd):
-                return None
-            user = ctypes.windll.user32
-            sequence = None
-            try:
-                if not set_clipboard_text(self.root.winfo_id(), text):
-                    return None
-                sequence = user.GetClipboardSequenceNumber()
-                if not send_keys([(17, 0, 0), (16, 0, 0), (86, 0, 0), (86, 0, 2), (16, 0, 2), (17, 0, 2)]):
-                    return False
-                after = pane_signature(hwnd)
-                if after == before and self.is_active(hwnd):
-                    after = pane_signature(hwnd)
-                return bool(after and after != before)
-            finally:
-                if sequence is None or user.GetClipboardSequenceNumber() == sequence:
-                    ole.OleSetClipboard(previous)
-        finally:
-            if previous:
-                vtable = ctypes.cast(previous, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents
-                ctypes.WINFUNCTYPE(wintypes.ULONG, ctypes.c_void_p)(vtable[2])(previous)
+        cleared = self.record_submission("sent")
+        self.hide(restore=False, keep=False, already_cleared=cleared)
 
 
 if __name__ == "__main__":
@@ -773,7 +928,12 @@ if __name__ == "__main__":
     try:
         root = tk.Tk()
         root.withdraw()
-        Composer(root, Path(sys.argv[1]) if len(sys.argv) > 1 else None)
-        root.mainloop()
+        if sys.argv[1:] == ["--inline"]:
+            submission = json.load(sys.stdin.buffer)
+            status = TerminalDelivery(root, submission).deliver(submission["text"])
+            print(status, flush=True)
+        else:
+            Composer(root, Path(sys.argv[1]) if len(sys.argv) > 1 else None)
+            root.mainloop()
     finally:
         ctypes.windll.ole32.OleUninitialize()

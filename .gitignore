@@ -18,6 +18,7 @@
 /startWtByProxy-*.bat
 /agent-profiles/
 /backups/
+/data/
 *.log
 *.pid
 .proxy-manager-*

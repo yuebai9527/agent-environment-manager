@@ -10,10 +10,12 @@ import ipaddress
 import json
 import os
 from pathlib import Path, PureWindowsPath
+import queue
 import re
 import secrets
 import shutil
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -30,10 +32,13 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
 from agent_windows import (
-    AgentWindows, WINDOW_ARGUMENT_AGENTS, managed_launcher, parse_launch_arguments, valid_window_emoji,
+    AgentWindows, WindowStream, WINDOW_ARGUMENT_AGENTS, managed_launcher, parse_launch_arguments, valid_window_emoji,
     valid_window_icon, window_marker,
 )
 from antigravity_acp import APP_DATA_DIR as ACP_DATA_DIR
+from wt_messages import MessageHistory
+from wt_sessions import ReplySync
+from workbench_diagnostics import Diagnostics, trace_event
 from null_browser import (
     ASSOCSTR_EXECUTABLE, ASSOCSTR_PROGID, NullBrowser, NullBrowserError, is_null_browser, query_association,
 )
@@ -405,10 +410,21 @@ class Manager:
         self.null_browser = NullBrowser()
         self.upstream_verification = None
         self.window_composer = None
+        self.inline_delivery = threading.Lock()
+        self.inline_target = None
         self.window_language = "zh"
         self.agent_windows = AgentWindows(self.root / ".proxy-manager-agent-windows.json",
                                           lambda path, data: atomic_write(path, encode_json(data)), terminal_tab_titles)
         self.agent_windows.reply_observer = self.notify_agent_reply
+        self.history = MessageHistory(self.root)
+        self.reply_sync = ReplySync(self.agent_windows, self.history)
+        self.node_display_cache = None
+        self.display_snapshot_lock = threading.Lock()
+        self.display_snapshot = None
+        self.network_generation = 0
+        self.diagnostics = None
+        self.refresh_draft_flags()
+        self.refresh_message_counts()
         # Complete a file rollback if an earlier save was interrupted.
         if (self.root / JOURNAL).exists():
             record = json.loads((self.root / JOURNAL).read_text("utf-8"))
@@ -638,6 +654,210 @@ class Manager:
             raise ManagerError("folder_open_failed", str(exc))
         return {"opened": str(path)}
 
+    def refresh_draft_flags(self):
+        try:
+            self.agent_windows.restore_drafts(self.history.draft_ids())
+        except (sqlite3.Error, OSError):
+            pass
+
+    def refresh_message_counts(self):
+        try:
+            with LOCK:
+                self.agent_windows.update_message_counts(self.history.counts())
+        except (sqlite3.Error, OSError):
+            pass  # A damaged history file must not prevent normal terminal use.
+
+    @staticmethod
+    def chat_token(row):
+        value = (row["id"], row.get("hwnd"), row.get("stateToken"), row.get("started"))
+        return hashlib.sha256(repr(value).encode()).hexdigest()
+
+    def chat_target(self, identifier, token):
+        row = self.agent_windows.record(identifier)
+        if (not row or row.get("closed") or not self.agent_windows.desktop or
+                not self.agent_windows.desktop.owns(row["hwnd"], identifier) or
+                self.chat_token(row) != token):
+            raise ManagerError("chat_changed", status=409)
+        if self.agent_windows.composing(row["hwnd"]):
+            raise ManagerError("chat_busy", status=409)
+        return row
+
+    def deliver_inline(self, row, text):
+        """Only pass an already validated, owned window to the isolated clipboard worker."""
+        tracker, hwnd = self.agent_windows, row["hwnd"]
+        desktop = tracker.desktop
+        previous = desktop.active_window()
+        browser = desktop.owner_executable(previous) if previous else None
+        restore = browser and Path(browser).name.lower() in {
+            "chrome.exe", "msedge.exe", "firefox.exe", "brave.exe", "vivaldi.exe", "opera.exe"
+        }
+        try:
+            if not tracker.focus(row["id"], self.summon_agent_window):
+                return "failed"
+            self.chat_target(row["id"], self.chat_token(row))
+            data = json.dumps({"id": row["id"], "hwnd": hwnd, "text": text}).encode()
+            try:
+                proc = subprocess.run([sys.executable, str(ROOT / "wt_composer.py"), "--inline"],
+                                      input=data, capture_output=True, creationflags=NO_WINDOW, timeout=20)
+            except OSError:
+                return "failed"
+            except subprocess.TimeoutExpired:
+                return "uncertain"
+            status = proc.stdout.decode("ascii", "ignore").strip()
+            return status if not proc.returncode and status in ("sent", "failed") else "uncertain"
+        finally:
+            # Never take focus back from a different app the user just switched to.
+            if (restore and desktop.active_window() == hwnd and desktop.owns(hwnd, row["id"])
+                    and desktop.owner_executable(previous) == browser):
+                desktop.focus(previous)
+
+    def send_inline(self, identifier, payload):
+        from wt_composer import valid_submission
+        text = payload.get("text")
+        if not valid_submission(text):
+            raise ManagerError("chat_invalid")
+        if not self.inline_delivery.acquire(False):
+            raise ManagerError("chat_busy", status=409)
+        try:
+            self.inline_target = identifier
+            row = self.chat_target(identifier, payload.get("token"))
+            # No retry may submit a stale (or already delivered) draft.
+            if self.history.draft(identifier)[0] != text:
+                raise ManagerError("chat_conflict", status=409)
+            started = time.time_ns() // 1_000_000
+            status = self.deliver_inline(row, text)
+            try:
+                mid = self.history.record(row, text, status)
+            except (OSError, sqlite3.Error) as exc:
+                raise ManagerError("chat_uncertain", status=503) from exc
+            self.agent_windows.submitted(identifier, row["hwnd"], mid, status, started)
+            self.agent_windows.set_draft(identifier, bool(self.history.draft(identifier)[0]))
+            self.refresh_message_counts()
+            if self.agent_windows.history_observer:
+                self.agent_windows.history_observer(identifier)
+            return {"status": status, "id": mid}
+        finally:
+            self.inline_target = None
+            self.inline_delivery.release()
+
+    def chat_operation(self, operation, payload):
+        from wt_images import image_refs, render_image, reveal_image
+        tracker = self.agent_windows
+        if operation == "conversations":
+            with tracker.condition:
+                unseen = {key: row.get("replySeenAt", 0) for key, row in tracker.managed.items()
+                          if row.get("replyAt", 0) > row.get("replySeenAt", 0)}
+            return {"items": self.history.conversations(unseen)}
+        identifier = payload.get("window")
+        if not isinstance(identifier, str) or not re.fullmatch("[0-9a-f]{32}", identifier):
+            raise ManagerError("invalid_request")
+        row = tracker.record(identifier)
+        if not row:
+            raise ManagerError("agent_window_closed", status=404)
+        if operation == "read":
+            tracker.acknowledge_work(identifier, payload.get("workAt"))
+            if row.get("replyAt") == payload.get("at"):
+                tracker.acknowledge_reply(identifier)
+            return {}
+        if operation == "send":
+            return self.send_inline(identifier, payload)
+        if operation == "draft-image":
+            path = payload.get("path")
+            if path not in [ref[2] for ref in image_refs(self.history.draft(identifier)[0])]:
+                raise ManagerError("message_image_missing", status=404)
+            if payload.get("action") == "reveal":
+                reveal_image(path)
+                return {}
+            size = 4096 if payload.get("action") == "original" else 180
+            return render_image(path, size, size), "image/png"
+        if operation in ("pick-files", "paste-files"):
+            self.chat_target(identifier, payload.get("token"))
+            if operation == "pick-files":
+                initial = Path(row.get("cwd") or self.root)
+                return self.pick_windows_path("chat-files", "Add files" if payload.get("english") is True else "添加文件", initial)
+            from wt_composer import clipboard_file_paths, save_clipboard_screenshot
+            paths = clipboard_file_paths()
+            if not paths:
+                screenshot = save_clipboard_screenshot(self.root)
+                if not screenshot:
+                    raise ManagerError("chat_clipboard")
+                paths = [screenshot]
+            return {"paths": paths}
+        if operation == "save-draft":
+            text, caret = payload.get("text"), payload.get("caret")
+            revision = payload.get("revision")
+            if (not isinstance(text, str) or len(text) > 64000 or not isinstance(caret, str)
+                    or not re.fullmatch(r"\d{1,6}\.\d{1,6}", caret) or not isinstance(revision, str)):
+                raise ManagerError("invalid_request")
+            if self.inline_target == identifier or (not row.get("closed") and tracker.composing(row["hwnd"])):
+                raise ManagerError("chat_busy", status=409)
+            try:
+                self.history.save_draft(identifier, text, caret, expected=revision)
+            except ValueError as exc:
+                raise ManagerError("chat_conflict", status=409) from exc
+            tracker.set_draft(identifier, bool(text))
+        else:
+            text, caret = self.history.draft(identifier)
+        return {"text": text, "caret": caret, "revision": self.history.revision(text),
+                "images": list(dict.fromkeys(ref[2] for ref in image_refs(text))),
+                "token": self.chat_token(row) if not row.get("closed") else ""}
+
+    def window_messages(self, payload):
+        operation = payload.get("operation")
+        try:
+            if operation in ("conversations", "draft", "save-draft", "send", "pick-files",
+                             "paste-files", "draft-image", "read"):
+                return self.chat_operation(operation, payload)
+            if operation == "search":
+                window, query = payload.get("window", ""), payload.get("query", "")
+                mode, before = payload.get("mode", "all"), payload.get("before", 0)
+                agent, since = payload.get("agent", ""), payload.get("since", 0)
+                if (not isinstance(window, str) or window and not re.fullmatch(r"[0-9a-f]{32}", window)
+                        or not isinstance(query, str) or len(query) > 256
+                        or mode not in ("all", "replies", "unlinked", "favorites", "images", "attention")
+                        or not isinstance(agent, str) or agent and agent not in AGENTS
+                        or type(since) is not int or not 0 <= since < 2**63
+                        or type(before) is not int or not 0 <= before < 2**63):
+                    raise ManagerError("invalid_request")
+                names = {row["id"]: row.get("alias", "") + "\n" + row.get("title", "")
+                         for row in self.agent_windows.snapshot} if query else None
+                agents = {}
+                if agent:
+                    with self.agent_windows.condition:
+                        agents = {key: row["profile"][0] for key, row in self.agent_windows.managed.items()
+                                  if row.get("profile")}
+                if payload.get("sync") is True:
+                    self.reply_sync.schedule()
+                result = self.history.search(window, query, mode, before, names=names, agents=agents,
+                                             agent=agent, since=since, summary=payload.get("summary") is True)
+                hints = self.reply_sync.hints
+                for item in result["items"]:
+                    if "reply" not in item and item["status"] != "failed":
+                        hint = hints.get(item["id"])
+                        item["matchState"] = hint[1] if hint else "unlinked"
+                return result
+            key = payload.get("id")
+            if type(key) is not int or not 0 < key < 2**63:
+                raise ManagerError("invalid_request")
+            if operation in ("thumbnail", "original", "reveal"):
+                return self.history.image(key, operation, payload.get("reply") is True)
+            if operation == "quote":
+                return {"text": self.history.quote(key, payload.get("reply") is True)}
+            if operation == "favorite" and type(payload.get("value")) is bool:
+                self.history.change(key, payload["value"])
+                return {}
+            if operation == "delete" and payload.get("confirmed") is True:
+                self.history.change(key)
+                self.refresh_message_counts()
+                return {}
+            raise ManagerError("invalid_request")
+        except LookupError as exc:
+            raise ManagerError("message_gone", status=404) from exc
+        except OSError as exc:
+            raise ManagerError("message_image_missing", status=404) from exc
+        except sqlite3.Error as exc:
+            raise ManagerError("message_store_unavailable", status=503) from exc
+
     def manage_agent_script(self, payload):
         operation = payload.get("operation")
         if operation == "delete":
@@ -684,13 +904,21 @@ class Manager:
             identifier = payload.get("id")
             if not isinstance(identifier, str) or not re.fullmatch(r"[0-9a-f]{32}", identifier):
                 raise ManagerError("invalid_request")
+            if operation == "compose-window" and self.inline_delivery.locked():
+                raise ManagerError("chat_busy", status=409)
+            quote = ""
+            if operation == "compose-window" and "quoteId" in payload:
+                quote = self.window_messages({"operation": "quote", "id": payload["quoteId"],
+                                              "reply": payload.get("quoteReply") is True})["text"]
             focused = self.agent_windows.focus(identifier, self.summon_agent_window)
             if focused is None:
                 raise ManagerError("agent_window_closed", status=404)
             if operation == "compose-window":
-                self.open_window_composer(identifier, payload)
+                self.open_window_composer(identifier, payload, quote)
             elif operation == "view-window-reply" and focused:
                 self.agent_windows.acknowledge_reply(identifier)
+            if focused and operation in ("compose-window", "view-window-reply"):
+                self.agent_windows.acknowledge_work(identifier, payload.get("workAt"))
             return {"focused": focused}
         if operation in ("close-window", "restore-window", "get-window-arguments",
                          "save-window-arguments", "forget-window"):
@@ -708,6 +936,9 @@ class Manager:
                 if operation == "forget-window":
                     if not self.agent_windows.forget(identifier):
                         raise ManagerError("agent_window_record_unavailable", status=409)
+                    if self.window_composer and self.window_composer.poll() is None:
+                        self.send_window_composer({"notification": "forget", "id": identifier})
+                    self.history.save_draft(identifier, "")
                     return {"removed": True}
                 if operation in ("get-window-arguments", "save-window-arguments"):
                     record = self.agent_windows.record(identifier)
@@ -771,7 +1002,7 @@ class Manager:
         details = self.agent_script_app_details(apps, defaults)
         return {"values": apps, "defaults": defaults, **details, "editorIcon": details["icons"]["editor"]}
 
-    def open_window_composer(self, identifier, payload):
+    def open_window_composer(self, identifier, payload, quote=""):
         row = self.agent_windows.record(identifier)
         desktop = self.agent_windows.desktop
         if not row or row.get("closed") or not desktop.owns(row["hwnd"], identifier):
@@ -783,6 +1014,11 @@ class Manager:
         message = {"id": identifier, "hwnd": row["hwnd"], "anchor": anchor, "alias": row.get("alias", ""),
                    "title": row.get("title") or Path(row["file"]).name, "english": payload.get("language") == "en",
                    "emoji": row.get("emoji", "")}
+        bounds = payload.get("rowBounds")
+        if (isinstance(bounds, list) and len(bounds) == 4
+                and all(type(n) is int and -100_000 <= n <= 100_000 for n in bounds)
+                and bounds[0] < bounds[2] and bounds[1] < bounds[3]):
+            message["rowBounds"] = bounds
         image = row.get("iconImage", "")
         if image and valid_window_icon(image):
             message.update(emoji="", emojiPreview=image)
@@ -791,6 +1027,8 @@ class Manager:
             if preview and valid_window_icon(preview):
                 message["emojiPreview"] = preview
         self.window_language = "en" if message["english"] else "zh"
+        if quote:
+            message["quote"] = quote
         self.send_window_composer(message)
 
     def notify_agent_reply(self, identifier):
@@ -811,7 +1049,7 @@ class Manager:
         with LOCK:
             try:
                 if not self.window_composer or self.window_composer.poll() is not None:
-                    self.agent_windows.clear_drafts()
+                    self.refresh_draft_flags()
                     python = Path(sys.executable).with_name("pythonw.exe")
                     layout = self.root / ".proxy-manager-composer-layout.json"
                     self.window_composer = subprocess.Popen([str(python), str(ROOT / "wt_composer.py"), str(layout)],
@@ -832,7 +1070,17 @@ class Manager:
                         update = json.loads(line)
                     except (ValueError, UnicodeError):
                         continue
-                    if not isinstance(update, dict) or not isinstance(update.get("id"), str) or type(update.get("draft")) is not bool:
+                    if not isinstance(update, dict) or not isinstance(update.get("id"), str):
+                        continue
+                    if update.get("history") is True:
+                        if all(type(update.get(k)) is int for k in ("hwnd", "message", "started")):
+                            self.agent_windows.submitted(update["id"], update["hwnd"], update["message"],
+                                                         update.get("status"), update["started"])
+                        self.refresh_message_counts()
+                        if self.agent_windows.history_observer:
+                            self.agent_windows.history_observer(update["id"])
+                        continue
+                    if type(update.get("draft")) is not bool:
                         continue
                     with LOCK:
                         if self.window_composer is not process:
@@ -841,7 +1089,7 @@ class Manager:
         finally:
             with LOCK:
                 if self.window_composer is process:
-                    self.agent_windows.clear_drafts()
+                    self.refresh_draft_flags()
 
     def summon_agent_window(self, identifier, hwnd):
         try:
@@ -1170,7 +1418,9 @@ root.attributes("-topmost", True)
 root.update()
 try:
     options = {"parent": root, "title": sys.argv[2], "initialdir": sys.argv[1]}
-    if sys.argv[3] in ("bat", "exe"):
+    if sys.argv[3] == "chat-files":
+        selected = filedialog.askopenfilenames(**options)
+    elif sys.argv[3] in ("bat", "exe"):
         extension = sys.argv[3]
         selected = filedialog.askopenfilename(filetypes=[(extension.upper(), "*." + extension)], **options)
     else:
@@ -1184,6 +1434,8 @@ print(json.dumps(selected))
         except (ManagerError, ValueError) as exc:
             error = "script_picker_failed" if mode == "exe" else "environment_picker_failed"
             raise ManagerError(error, getattr(exc, "detail", "")) from exc
+        if mode == "chat-files":
+            return {"paths": [str(Path(item)) for item in selected]}
         return {"path": str(Path(selected)) if selected else ""}
 
     @staticmethod
@@ -1646,6 +1898,26 @@ print(json.dumps(selected))
             os.unlink(name)
 
     def network_snapshot(self):
+        if os.name == "nt":
+            try:
+                from workbench_network import network_snapshot
+                return network_snapshot(self.root / CONFIG)
+            except (ImportError, AttributeError, ValueError, OSError) as exc:
+                if self.diagnostics:
+                    self.diagnostics.log(f"native snapshot unavailable ({type(exc).__name__}), using PowerShell")
+        return self.powershell_network_snapshot()
+
+    def display_network_snapshot(self, key):
+        # Coalesce concurrent UI refreshes. Actions, probes and apply always read fresh data.
+        with self.display_snapshot_lock:
+            cached = self.display_snapshot
+            if cached and cached[0] == key and time.monotonic() - cached[1] < 1:
+                return cached[2]
+            snapshot = self.network_snapshot()
+            self.display_snapshot = (key, time.monotonic(), snapshot)
+            return snapshot
+
+    def powershell_network_snapshot(self):
         path = str(self.root / CONFIG).replace("'", "''")
         source = ("$target='" + path + "'; "
                   "$pattern='(?i)(?:^|[\\s\\x22])'+[regex]::Escape($target)+'(?=$|[\\s\\x22])'; "
@@ -2010,9 +2282,9 @@ print(json.dumps(selected))
             result["revision"] = self.revision()
             return result
 
-    def runtime(self):
+    def runtime(self, display_key=None):
         try:
-            data = self.network_snapshot()
+            data = self.network_snapshot() if display_key is None else self.display_network_snapshot(display_key)
             processes = data.get("processes") or []
             listeners = data.get("listeners") or []
             pids = {p["pid"] for p in processes}
@@ -2346,14 +2618,22 @@ print(json.dumps(selected))
         return [record for _, _, _, record in results[:30]]
 
     def node_display(self):
+        path = self.root / NODE_DISPLAY
         try:
-            data = json.loads((self.root / NODE_DISPLAY).read_text("utf-8"))
+            stat = path.stat()
+            signature = (stat.st_mtime_ns, stat.st_size, stat.st_ino)
+            cached = self.node_display_cache
+            if cached and cached[0] == signature:
+                return copy.deepcopy(cached[1])
+            data = json.loads(path.read_text("utf-8"))
         except FileNotFoundError:
+            self.node_display_cache = None
             return {"version": 0, "orderVersion": 0, "order": None, "tests": {}}
         if (not isinstance(data, dict) or type(data.get("version")) is not int
                 or type(data.get("orderVersion")) is not int or not isinstance(data.get("tests"), dict)
                 or (data.get("order") is not None and not isinstance(data["order"], list))):
             raise ManagerError("node_display_invalid")
+        self.node_display_cache = (signature, copy.deepcopy(data))
         return data
 
     @staticmethod
@@ -2439,7 +2719,16 @@ print(json.dumps(selected))
         return fingerprint.hexdigest()
 
     def state(self):
+        start = time.monotonic()
         with LOCK:
+            key = (self.network_generation, self.config_fingerprint())
+        # Neither a slow OS query nor extracting the upstream icon should hold the edit lock.
+        status = self.runtime(display_key=key)
+        sampled = time.monotonic()
+        with LOCK:
+            if key != (self.network_generation, self.config_fingerprint()):
+                status = self.runtime()
+            acquired = time.monotonic()
             result = self.model()
             # Creation appends to the configuration arrays; edits retain their slots.
             result["nodes"].reverse()
@@ -2457,7 +2746,7 @@ print(json.dumps(selected))
             port = server.get("port")
             record_host = "127.0.0.1" if host.casefold() == "localhost" else normalized_ip(host) or host
             history = self.upstream_test_records().get(host_port(record_host, port)) if host else None
-            result.update(revision=self.revision(), status=self.runtime(), backups=self.backup_list(),
+            result.update(revision=self.revision(), status=status, backups=self.backup_list(),
                           configPath=str(self.root / CONFIG), corePath=str(self.core), agentScriptGeneration=True,
                           needsSetup=not result["nodes"] and (self.fresh_config or not self.core.is_file()),
                           upstreamSettings={"host": host, "port": port},
@@ -2468,8 +2757,10 @@ print(json.dumps(selected))
                           agentScriptActions=True, agentScriptDelete=True, agentWindows=bool(self.agent_windows.desktop),
                           agentWindowAliases=True, agentWindowRecovery=True, agentWindowArguments=True,
                           agentWindowDirectoryLinks=True,
+                          windowMessages=True, windowReplies=True, windowChat=True,
                           nodeWorkspace=True, nodeDetails=True,
                           configRevision=self.config_fingerprint(), nodeDisplay=True)
+        assembled = time.monotonic()
         try:
             apps = self.agent_script_app_details(self.agent_script_apps(), self.agent_script_defaults())
         except (ManagerError, OSError):
@@ -2477,6 +2768,11 @@ print(json.dumps(selected))
         result["scriptAppIcons"] = apps["icons"]
         result["scriptAppPaths"] = apps["paths"]
         result["scriptEditorIcon"] = apps["icons"]["editor"]
+        end = time.monotonic()
+        if self.diagnostics and end - start >= .5:
+            self.diagnostics.log(f"state snapshot={(sampled-start)*1000:.0f}ms "
+                                 f"lock/recheck={(acquired-sampled)*1000:.0f}ms "
+                                 f"model={(assembled-acquired)*1000:.0f}ms apps={(end-assembled)*1000:.0f}ms")
         return result
 
     def apply(self, payload):
@@ -2488,6 +2784,7 @@ print(json.dumps(selected))
                 raise ManagerError("process_failed", before["error"])
             # Keep an exact pre-restart snapshot for a user-triggered rollback.
             snapshot = self.commit({}, "before-apply")
+            self.network_generation += 1
             stop = self.root / "stop-chain-new.bat"
             start = self.root / "start-chain-new.bat"
             outputs = []
@@ -2581,8 +2878,48 @@ print(json.dumps(selected))
 class LocalServer(ThreadingHTTPServer):
     # Windows SO_REUSEADDR can allow a second process to bind the same port.
     allow_reuse_address = False
+    request_queue_size = 64
     managed = False
     stop_requested = False
+    diagnostics = None
+    workers = 4
+
+    def serve_forever(self, poll_interval=.5):
+        # Keep a few workers warm so a health check needn't start a new Windows
+        # thread. A long-lived event stream must never queue other requests.
+        self.available = threading.BoundedSemaphore(self.workers)
+        self.requests = queue.SimpleQueue()
+        if self.diagnostics:
+            self.diagnostics.last_tick = time.monotonic()
+        for number in range(self.workers):
+            threading.Thread(target=self.worker, daemon=True, name=f"http-{number}").start()
+        try:
+            super().serve_forever(poll_interval)
+        finally:
+            for _ in range(self.workers):
+                self.requests.put(None)
+
+    def process_request(self, request, client_address):
+        request.settimeout(15)
+        if self.available.acquire(False):
+            self.requests.put((request, client_address, time.monotonic()))
+        else:
+            super().process_request(request, client_address)
+
+    def worker(self):
+        while (job := self.requests.get()) is not None:
+            connection, address, accepted = job
+            try:
+                latency = time.monotonic() - accepted
+                if latency > .5 and self.diagnostics:
+                    self.diagnostics.log(f"slow dispatch elapsed={latency * 1000:.0f}ms")
+                self.process_request_thread(connection, address)
+            finally:
+                self.available.release()
+
+    def service_actions(self):
+        if self.diagnostics:
+            self.diagnostics.tick()
 
     def server_bind(self):
         if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
@@ -2591,6 +2928,8 @@ class LocalServer(ThreadingHTTPServer):
 
     def server_close(self):
         if hasattr(self, "manager"):
+            if hasattr(self.manager, "reply_sync"):
+                self.manager.reply_sync.close()
             self.manager.agent_windows.close()
         super().server_close()
 
@@ -2622,6 +2961,12 @@ class Handler(BaseHTTPRequestHandler):
             raise ManagerError("forbidden", status=403)
 
     def do_GET(self):
+        if self.server.diagnostics:
+            with self.server.diagnostics.request("GET", self.path):
+                return self.get_response()
+        return self.get_response()
+
+    def get_response(self):
         try:
             self.check_host()
             url = urlsplit(self.path)
@@ -2644,7 +2989,7 @@ class Handler(BaseHTTPRequestHandler):
                 supplied = parse_qs(url.query).get("token", [""])[0]
                 if not secrets.compare_digest(supplied.encode("utf-8"), self.server.token.encode("ascii")):
                     raise ManagerError("forbidden", status=403)
-                return self.stream_agent_windows()
+                return self.stream_agent_windows(parse_qs(url.query).get("delta") == ["1"])
             if path.startswith("/api/i18n/"):
                 language = path.rsplit("/", 1)[-1]
                 if language not in ("zh", "en"):
@@ -2657,6 +3002,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(200, resources)
             files = {"/": ("proxy-manager.html", "text/html; charset=utf-8"),
                      "/static/js/proxy-manager.js": ("static/js/proxy-manager.js", "text/javascript; charset=utf-8"),
+                     "/static/js/taskbar-clock.js": ("static/js/taskbar-clock.js", "text/javascript; charset=utf-8"),
+                     "/static/js/wt-chat.js": ("static/js/wt-chat.js", "text/javascript; charset=utf-8"),
+                     "/static/js/wt-messages.js": ("static/js/wt-messages.js", "text/javascript; charset=utf-8"),
+                     "/static/css/wt-messages.css": ("static/css/wt-messages.css", "text/css; charset=utf-8"),
                      "/static/css/proxy-manager.css": ("static/css/proxy-manager.css", "text/css; charset=utf-8"),
                      "/help": ("help/zh.html", "text/html; charset=utf-8"),
                      "/help/en": ("help/en.html", "text/html; charset=utf-8"),
@@ -2678,7 +3027,7 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as exc:
             self.send(500, {"error": "internal_error", "detail": str(exc)})
 
-    def stream_agent_windows(self):
+    def stream_agent_windows(self, delta=False):
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
         self.send_header("Cache-Control", "no-store")
@@ -2686,12 +3035,16 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.connection.settimeout(10)
         version = -1
+        stream = WindowStream() if delta else None
         try:
             while True:
                 updated, rows, closed = self.server.manager.agent_windows.changes(version, 12)
                 if closed:
                     return
-                data = f"data: {json.dumps(rows, ensure_ascii=False)}\n\n" if updated != version else ": heartbeat\n\n"
+                data = ": heartbeat\n\n"
+                if updated != version:
+                    event = stream.update(rows) if stream else rows
+                    data = f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
                 self.wfile.write(data.encode("utf-8"))
                 self.wfile.flush()
                 version = updated
@@ -2699,6 +3052,12 @@ class Handler(BaseHTTPRequestHandler):
             pass
 
     def do_POST(self):
+        if self.server.diagnostics:
+            with self.server.diagnostics.request("POST", self.path):
+                return self.post_response()
+        return self.post_response()
+
+    def post_response(self):
         try:
             self.check_host()
             expected_origin = f"http://127.0.0.1:{self.server.server_port}"
@@ -2734,6 +3093,10 @@ class Handler(BaseHTTPRequestHandler):
                 result = manager.open_folder(payload)
             elif action == "agent-script":
                 result = manager.manage_agent_script(payload)
+            elif action == "window-messages":
+                result = manager.window_messages(payload)
+                if isinstance(result, tuple):
+                    return self.send(200, *result)
             elif action == "terminal-script-policy":
                 result = manager.terminal_script_policy(payload)
             elif action == "null-browser":
@@ -2831,21 +3194,32 @@ if ($link.TargetPath -ne $target -or $link.Arguments -ne $arguments -or $link.Wo
 
 def watch_launcher(server, pid):
     from agent_windows import WindowsDesktop
-    from workbench_launcher import wait
+    from workbench_launcher import wait_any
 
     desktop = WindowsDesktop()
     parent = desktop.open_process(0x00100000, False, pid)  # SYNCHRONIZE
     if not parent:
         raise SystemExit("Workbench launcher exited before the server started.")
+    trace = desktop.new_event(None, False, False, trace_event(os.getpid()))
 
     def monitor():
+        handles = (wintypes.HANDLE * 2)(parent, trace)
         try:
-            if wait(parent, 0xffffffff) == 0:
-                server.shutdown()
+            while True:
+                result = wait_any(2 if trace else 1, handles, False, 0xffffffff)
+                if result == 1:
+                    # Independent of TCP, HTTP workers and the configuration lock.
+                    server.diagnostics.dump("launcher-timeout")
+                else:
+                    if result == 0:
+                        server.shutdown()
+                    return
         finally:
+            if trace:
+                desktop.close_handle(trace)
             desktop.close_handle(parent)
 
-    threading.Thread(target=monitor, daemon=True).start()
+    threading.Thread(target=monitor, daemon=True, name="launcher-monitor").start()
 
 
 def main():
@@ -2896,6 +3270,12 @@ def main():
         server.server_close()
         raise
     server.manager = manager
+    server.diagnostics = manager.diagnostics = Diagnostics(manager.root, server.server_port)
+    manager.reply_sync.diagnostics = server.diagnostics
+    manager.agent_windows.history_observer = manager.reply_sync.schedule
+    if any(not row.get("closed") and (row.get("work") or {}).get("message")
+           for row in manager.agent_windows.managed.values()):
+        manager.reply_sync.schedule()
     server.token = secrets.token_urlsafe(32)
     server.managed = bool(args.launcher_pid)
     print(f"{PRODUCT_NAME}: {url}\nConfig: {manager.root / CONFIG}\nCtrl+C to stop the manager (Xray keeps running).", flush=True)
