@@ -12,7 +12,7 @@ import threading
 import time
 from urllib.parse import unquote
 
-from agent_windows import SESSION_UUID, parse_launch_arguments
+from agent_windows import REPLY_GRACE_MS, resume_id, session_id
 from wt_images import local_image, render_image
 from wt_messages import digest
 
@@ -22,28 +22,16 @@ MAX_ANSWER = 256 * 1024
 TOLERANCE = 30_000
 
 
-def session_id(value):
-    return value.lower() if isinstance(value, str) and SESSION_UUID.fullmatch(value) else ""
-
-
-def resume_id(agent, arguments):
-    try:
-        args = parse_launch_arguments(arguments)
-    except (ValueError, OSError):
-        return ""
-    flags = ("resume",) if agent == "codex" else ("resume", "--resume", "-r")
-    for i, arg in enumerate(args):
-        if arg == "--":
-            break
-        if arg in flags and i + 1 < len(args):
-            return session_id(args[i + 1])
-        if arg.startswith("--resume=") and agent != "codex":
-            return session_id(arg.partition("=")[2])
-    return ""
-
-
 def fingerprint(text):
     return sha256(text.replace("\r\n", "\n").strip().encode("utf-8")).digest()
+
+
+def codex_cancelled(event):
+    """Only explicit user actions justify clearing a turn without a reply."""
+    if event.get("type") == "turn_aborted":
+        return event.get("reason") == "interrupted"
+    count = event.get("num_turns")
+    return event.get("type") == "thread_rolled_back" and type(count) is int and count > 0
 
 
 def millis(value):
@@ -165,20 +153,34 @@ class SessionReader:
         self.answers = {}
         self.waiting = set()
         self.pending = set()
-        self.aborted = set()
-        self.aborted_messages = set()
+        self.stopped_turns = {}
+        self.stopped_messages = {}
+        self.last_codex_turn = None
+        self.turn_started = 0
+        self.opening_inputs = {}
         self.final = ""
         self.event_inputs = []
         self.last_at = 0
         self.known = set()
 
-    def prompt(self, text, when, wanted):
+    def prompt(self, text, when, wanted, *, source="response_item"):
         if not self.turn or not text.strip() or not when:
             return
         digest = fingerprint(text)
+        started = 0
+        if self.turn_started and source not in self.opening_inputs:
+            # Codex may log its opening prompt after lengthy context compaction.
+            # Both input formats can describe that prompt. A later input in
+            # the same turn must qualify by its own timestamp.
+            if not self.opening_inputs or digest in self.opening_inputs.values():
+                started = self.turn_started
+            self.opening_inputs[source] = digest
         if digest in wanted:
-            self.inputs[digest].append((when, self.turn))
-            self.waiting.add(self.turn)
+            if source == "event_msg":
+                self.event_inputs.append((digest, when, started))
+            else:
+                self.inputs[digest].append((when, self.turn, started))
+                self.waiting.add(self.turn)
 
     def answer(self, turn, text, when):
         if turn in self.waiting and isinstance(text, str) and text.strip() and len(text) <= MAX_ANSWER:
@@ -195,29 +197,41 @@ class SessionReader:
             self.verified = True
         elif not self.verified:
             return
-        elif kind == "event_msg" and event == "task_started":
+        elif kind == "event_msg" and event in ("task_started", "turn_started"):
             self.turn = data.get("turn_id")
+            self.last_codex_turn = self.turn
+            self.turn_started = when
+            self.opening_inputs.clear()
             self.final = ""
             self.event_inputs = []
         elif kind == "event_msg" and event == "user_message" and self.turn:
             message = data.get("message")
-            if isinstance(message, str) and fingerprint(message) in wanted:
-                self.event_inputs.append((message, when))
+            if isinstance(message, str):
+                self.prompt(message, when, wanted, source="event_msg")
         elif kind == "response_item" and event == "message" and self.turn:
             if data.get("role") == "user":
                 self.prompt(text_parts(data.get("content"), "input_text"), when, wanted)
             elif data.get("role") == "assistant" and data.get("phase") == "final_answer":
                 self.final = text_parts(data.get("content"), "output_text")
-        elif kind == "event_msg" and event in ("task_complete", "turn_aborted"):
+        elif kind == "event_msg" and (event in ("task_complete", "turn_complete", "turn_aborted")
+                                      or codex_cancelled(data)):
             turn = data.get("turn_id")
-            if event == "turn_aborted" and self.turn and turn in (None, self.turn):
-                self.aborted.add(self.turn)
-                turn = self.turn
+            if event in ("turn_aborted", "thread_rolled_back"):
+                # A rollback may follow an abort. Never discard an archived reply
+                # or apply a late cancellation to a newer submission.
+                latest = self.last_codex_turn
+                if not latest or turn not in (None, latest) or latest in self.answers:
+                    return
+                turn = latest
+                self.stopped_turns[turn] = "cancelled" if codex_cancelled(data) else "aborted"
             if turn and turn == self.turn:
-                for text, stamp in self.event_inputs:
-                    if not any(t == turn for _, t in self.inputs[fingerprint(text)]):
-                        self.prompt(text, stamp, wanted)
-                if event == "task_complete":
+                fallback = {digest for digest, _, _ in self.event_inputs
+                            if not any(t == turn for _, t, _ in self.inputs[digest])}
+                for digest, stamp, started in self.event_inputs:
+                    if digest in fallback:
+                        self.inputs[digest].append((stamp, turn, started))
+                        self.waiting.add(turn)
+                if event in ("task_complete", "turn_complete"):
                     self.answer(turn, data.get("last_agent_message") or self.final, when)
             if turn == self.turn:
                 self.turn = None
@@ -286,7 +300,7 @@ class SessionReader:
                         self.turn = None
 
     def read(self, requests, stopped=lambda: False):
-        """Map locally submitted messages to unambiguous input events within 30 seconds."""
+        """Match exact input in a verified session near its submission or opening turn start."""
         wanted = {digest for _, digest, _ in requests}
         stat = self.path.stat()
         signature = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns)
@@ -340,20 +354,21 @@ class SessionReader:
         candidates = defaultdict(list)
         uses = Counter()
         for mid, digest, sent in requests:
-            for when, turn in self.inputs.get(digest, ()):
-                if abs(when - sent) <= TOLERANCE:
+            for when, turn, started in self.inputs.get(digest, ()):
+                if (abs(when - sent) <= TOLERANCE or
+                        (started and max(sent, started) <= when and abs(started - sent) <= TOLERANCE)):
                     hit = (turn, when, digest)
                     candidates[mid].append(hit)
                     uses[hit] += 1
         matched = {}
         self.pending.clear()
-        self.aborted_messages.clear()
+        self.stopped_messages.clear()
         for mid, hits in candidates.items():
             if len(hits) != 1 or uses[hits[0]] != 1:
                 continue
             turn, when, _ = hits[0]
-            if turn in self.aborted:
-                self.aborted_messages.add(mid)
+            if turn in self.stopped_turns:
+                self.stopped_messages[mid] = self.stopped_turns[turn]
                 continue
             if turn not in self.answers:
                 self.pending.add(mid)
@@ -369,8 +384,9 @@ class SessionReader:
         wanted = {digest for mid, digest, _ in requests if mid not in saved}
         for key in self.inputs.keys() - wanted:
             del self.inputs[key]
-        self.waiting = {turn for events in self.inputs.values() for _, turn in events}
-        self.aborted.intersection_update(self.waiting)
+        self.waiting = {turn for events in self.inputs.values() for _, turn, _ in events}
+        for turn in self.stopped_turns.keys() - self.waiting:
+            del self.stopped_turns[turn]
         for turn in self.answers.keys() - self.waiting:
             del self.answers[turn]
 
@@ -409,7 +425,7 @@ def reply_images(text, directory, workspace):
 
 
 def terminal_outcome(agent, home, sid, started):
-    """Check just the end of an identified transcript after WT stops showing its spinner."""
+    """Resolve title-only activity against the end of an identified transcript."""
     path = session_file(agent, home, sid)
     if not path or path.suffix != ".jsonl":
         return None
@@ -435,15 +451,31 @@ def terminal_outcome(agent, home, sid, started):
         if not raw.strip():
             continue
         item = json.loads(raw)
-        if not isinstance(item, dict) or millis(item.get("timestamp")) < started:
+        if not isinstance(item, dict):
+            return None
+        at = millis(item.get("timestamp"))
+        if not at:
             return None
         kind = item.get("type")
+        if at < started:
+            # Codex also animates its title while navigating history. Only a
+            # previously finished turn can establish that the session was idle.
+            # Leave a margin in case the title lagged an actual submission.
+            if agent == "codex" and at < started - 2000 and kind == "event_msg":
+                old = item.get("payload") or {}
+                if old.get("type") in ("task_complete", "turn_complete") or codex_cancelled(old):
+                    return "idle"
+            return None
         if agent == "codex" and kind == "event_msg":
             event = item.get("payload") or {}
-            if event.get("type") in ("task_started", "user_message", "turn_aborted"):
+            if codex_cancelled(event):
+                return "idle"
+            if event.get("type") in ("task_started", "turn_started", "user_message", "turn_aborted"):
                 return None
-            if event.get("type") == "task_complete":
+            if event.get("type") in ("task_complete", "turn_complete"):
                 return "done" if event.get("last_agent_message") else None
+        elif agent == "codex" and kind == "response_item" and (item.get("payload") or {}).get("role") == "user":
+            return None
         elif agent == "claude" and not item.get("isSidechain") and not item.get("isMeta"):
             if kind in ("user", "assistant"):
                 final = (item.get("message") or {}).get("stop_reason") in ("end_turn", "stop_sequence")
@@ -465,6 +497,7 @@ class ReplySync:
         self.closing = False
         self.diagnostics = None
         self.hints = {}
+        self.checked_quiet = {}
 
     def schedule(self, identifier=None):
         with self.start_lock:
@@ -502,6 +535,8 @@ class ReplySync:
             self.diagnostics.log(f"reply sync {label} {type(exc).__name__}")
 
     def check_terminal_outcomes(self, managed, now):
+        self.checked_quiet = {key: stamp for key, stamp in self.checked_quiet.items()
+                              if key in managed and (managed[key].get("work") or {}).get("quiet") == stamp}
         if not any((r.get("work") or {}).get("quiet") for r in managed.values() if not r.get("closed")):
             return None
         sessions = {}
@@ -520,16 +555,24 @@ class ReplySync:
             row = managed[key]
             work = row.get("work") or {}
             quiet = work.get("quiet")
-            if (not quiet or work.get("message") or work.get("state") != "working" or
-                    now - quiet >= 8000 or uses[identity] != 1 or self.closing):
+            # A Codex completion can arrive after the title has settled. For
+            # submitted messages only an exact prompt match may resolve the turn.
+            recheck = work.get("state") == "unknown" and identity[0] == "codex"
+            if (not quiet or work.get("message") or uses[identity] != 1 or self.closing or
+                    self.checked_quiet.get(key) == quiet or
+                    (not recheck and work.get("state") != "working")):
                 continue
+            if recheck and now - quiet >= REPLY_GRACE_MS:
+                self.checked_quiet[key] = quiet
             try:
                 outcome = terminal_outcome(*identity, work["at"])
             except (OSError, ValueError, sqlite3.Error, AttributeError, TypeError):
                 outcome = None
-            if outcome:
+            if outcome == "idle" and now - quiet < 2000 and not recheck:
+                retry = True  # Give the Agent time to flush the last event.
+            elif outcome in ("idle", "done"):
                 self.tracker.terminal_result(key, row, outcome)
-            else:
+            elif now - quiet < (REPLY_GRACE_MS if identity[0] == "codex" else 8000):
                 retry = True
         return 2 if retry else None
 
@@ -577,18 +620,29 @@ class ReplySync:
             except Exception as exc:
                 self.readers.pop(key, None)
                 self.report(agent, exc)
-            # Some users disable hooks. Only check recent pending turns, never poll idle histories.
+            # Hooks may be disabled. Keep following the window's current
+            # submission even when a long task outlives the history retry limit.
             for mid, _, sent in prompts:
                 if mid in found:
                     self.tracker.message_progress(owner[mid], mid, "done")
                     continue
-                if reader and mid in reader.aborted_messages:
-                    self.tracker.message_progress(owner[mid], mid, "aborted")
-                    hints[mid] = (owner[mid], "unlinked")
+                if reader and mid in reader.stopped_messages:
+                    phase = reader.stopped_messages[mid]
+                    self.tracker.message_progress(owner[mid], mid, phase)
+                    hints[mid] = (owner[mid], "cancelled" if phase == "cancelled" else "unlinked")
                     continue
-                live = not managed[owner[mid]].get("closed") and now - sent < 1_800_000
+                row = managed[owner[mid]]
+                work = row.get("work") or {}
+                current = work.get("message") == mid
+                active = current and work.get("state") in ("working", "attention")
+                quiet = work.get("quiet") if current else None
+                finishing = quiet and now - quiet < 120_000
+                live = not row.get("closed") and (active or finishing or now - sent < 1_800_000)
                 if live:
-                    retry = min(retry or 15, 4 if now - sent < 120_000 else 15)
+                    delay = 4 if now - sent < 120_000 else 15
+                    if finishing and now - quiet < REPLY_GRACE_MS:
+                        delay = 2
+                    retry = min(retry or delay, delay)
                 state = "unlinked" if reader else "noFile"
                 if live and reader and mid in reader.pending:
                     self.tracker.message_progress(owner[mid], mid, "waiting")

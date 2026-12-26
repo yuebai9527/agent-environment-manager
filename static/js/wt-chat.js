@@ -7,7 +7,7 @@ function createWtChat({call, row, nameOf, logoSlot, preview, sent, redraw, pinBo
   const alert = $("#wt-compose-alert"), strip = $("#wt-draft-images"), off = $("#wt-compose-off");
   const button = action => $('[data-chat="' + action + '"]', editor);
   const drafts = new Map();
-  let active, stateKey, pathsKey, loading, sending, waitingTimer;
+  let active, stateKey, pathsKey, loading, waitingTimer;
 
   function notice(d, error) {
     d.error = error;
@@ -23,17 +23,18 @@ function createWtChat({call, row, nameOf, logoSlot, preview, sent, redraw, pinBo
   function update() {
     const d = active;
     if (!d) return;
-    const locked = d.busy || !d.ready || d.closed || d.composing;
+    const locked = d.busy || d.delivering || !d.ready || d.closed || d.composing;
     text.readOnly = !!locked;
     text.disabled = d.closed || d.composing;
     button("files").disabled = button("paste").disabled = !!locked;
     const length = Array.from(d.text).length;
-    button("send").disabled = !!(locked || !d.text.trim() || length > 4000 || sending);
+    button("send").disabled = !!(locked || !d.text.trim() || length > 4000);
     const waiting = d.waiting && d.waiting.until > Date.now();
     feedback.classList.toggle("is-waiting", !!waiting && !d.busy && !d.dirty);
     feedback.classList.toggle("is-limit", length > 4000);
-    feedback.textContent = d.busy ? t(d.busy) : length > 4000 ? length + " / 4000" :
-      d.dirty ? t("wtSaving") : waiting ? t("wtWaiting") : length ? t("wtDraftSaved") : t("wtKeys");
+    feedback.textContent = d.busy ? t(d.busy) : d.delivering ? t("wtSending") : length > 4000 ? length + " / 4000" :
+      d.dirty ? t("wtSaving") : waiting ? t(d.waiting.matched ? "wtMatch.waiting" : "wtStatus.sent") :
+      length ? t("wtDraftSaved") : t("wtKeys");
     alert.classList.toggle("hidden", !d.error);
     $("span", alert).textContent = d.error ? (typeof d.error === "string" ? d.error : errorText(d.error)) : "";
     button("reload").classList.toggle("hidden", !d.error || d.error.code !== "chat_conflict" && d.ready);
@@ -168,6 +169,11 @@ function createWtChat({call, row, nameOf, logoSlot, preview, sent, redraw, pinBo
     if (active && active.id === id && target) {
       $("#wt-target-name strong").textContent = target.alias || target.title;
       $("#wt-target-name").dataset.tooltip = nameOf(target);
+      if (key === stateKey && active.delivering !== !!target.delivering) {
+        active.delivering = !!target.delivering;
+        if (!active.delivering && !active.busy) read(active, true);
+        update();
+      }
     }
     if (key === stateKey) return;
     stateKey = key;
@@ -183,6 +189,7 @@ function createWtChat({call, row, nameOf, logoSlot, preview, sent, redraw, pinBo
     const d = active = drafts.get(id);
     d.closed = !!target.closed;
     d.composing = !!target.composing;
+    d.delivering = !!target.delivering;
     const disabled = d.closed || d.composing;
     off.classList.toggle("hidden", !disabled);
     $("#wt-compose-on").classList.toggle("hidden", disabled);
@@ -238,16 +245,19 @@ function createWtChat({call, row, nameOf, logoSlot, preview, sent, redraw, pinBo
     const d = active;
     if (!d || text.readOnly || button("send").disabled) return;
     const value = d.text;
-    sending = d;
+    const token = d.token;
+    const background = ["codex","claude","antigravity"].includes(row(d.id)?.agent);
     d.busy = "wtSending";
     d.error = null;
     update();
     let requested = false;
     try {
       await flushDraft(d.id);
-      if (active !== d || d.closed || d.composing || d.text !== value) return;
+      // A send belongs to the original window even if the user switches chats
+      // while the draft is being persisted. Legacy foreground sends stay local.
+      if ((!background && active !== d) || d.closed || d.composing || d.text !== value || d.token !== token) return;
       requested = true;
-      const result = await call("send", {window:d.id, token:d.token, text:value});
+      const result = await call("send", {window:d.id, token, text:value});
       if (result.status === "sent") {
         d.text = d.saved = "";
         d.dirty = false;
@@ -255,13 +265,13 @@ function createWtChat({call, row, nameOf, logoSlot, preview, sent, redraw, pinBo
         d.waiting = {id:result.id, until:Date.now()+180000};
         if (active === d) { text.value = ""; showImages(d, []); grow(); }
       } else {
-        d.error = t(result.status === "failed" ? "wtSendFailed" : "error.chat_uncertain");
+        d.error = t(result.status === "failed" ?
+          (result.background ? "wtBackgroundFailed" : "wtSendFailed") : "error.chat_uncertain");
       }
       sent(d.id, result);
     } catch (error) {
       d.error = requested && !error.code ? t("error.chat_uncertain") : error;
     } finally {
-      sending = null;
       d.busy = "";
       if (active === d && !d.ready) await read(d);
       update();
@@ -274,10 +284,12 @@ function createWtChat({call, row, nameOf, logoSlot, preview, sent, redraw, pinBo
   }
   function replies(items) {
     const d = active;
-    if (d?.waiting && items.some(item => item.id === d.waiting.id && item.reply)) {
-      d.waiting = null;
-      update();
-    }
+    if (!d?.waiting) return;
+    const item = items.find(item => item.id === d.waiting.id);
+    if (!item) return;
+    if (item.reply) d.waiting = null;
+    else d.waiting.matched = item.matchState === "waiting";
+    update();
   }
   let editorWidth = 0;
   new ResizeObserver(() => {

@@ -3,6 +3,9 @@
 const $ = (selector, root = document) => root.querySelector(selector);
 const $$ = (selector, root = document) => Array.from(root.querySelectorAll(selector));
 const escapeHtml = value => String(value ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const AUTHOR = "yuebai9527";
+const AUTHOR_EMAIL = "yuebai9527@gmail.com";
+const PROJECT_URL = `https://github.com/${AUTHOR}/agent-environment-manager`;
 let state = null;
 let messages = {};
 let language = localStorage.getItem("proxy-manager-language") || "zh";
@@ -30,6 +33,11 @@ async function renewWorkbenchSession(signal) {
   if (token && token !== session.token) sessionNeedsRefresh = true;
   token = session.token;
   $("#stop-workbench").classList.toggle("hidden", !session.managed);
+  const version = $("#project-version");
+  if (session.version && version.textContent !== session.version) {
+    version.textContent = session.version;
+    version.href = `${PROJECT_URL}/releases/tag/${encodeURIComponent(session.version)}`;
+  }
 }
 
 async function watchWorkbench() {
@@ -93,6 +101,8 @@ const NODE_TEST_STATUSES = ["passed", "failed", "incomplete", "stale", "untested
 const nodeFilters = {region: "", status: ""};
 let retestBatch = null;
 const ICONS = {
+  external: '<path d="M7 17 18 6M7 6h11v11"/>',
+  mail: '<rect x="2" y="5" width="20" height="14" rx="2"/><path d="m3 7 9 6 9-6"/>',
   image: '<rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="9" cy="9" r="1.5"/><path d="m3 17 5-4 4 3 5-6 4 5"/>',
   activity: '<path d="M21 12a9 9 0 1 1-9-9M16 4l2 1m2 3 1 2" />',
   alert: '<circle cx="12" cy="12" r="9"/><path d="M12 7v6m0 3h.01"/>',
@@ -563,7 +573,7 @@ function initScriptWindows() {
     const timer = phase === "working" && Number.isSafeInteger(row.workAt) ?
       '<time data-since="' + row.workAt + '"></time>' : "";
     const body = icon(taskIcons[phase]) + escapeHtml(t("windowTask." + phase)) + timer;
-    const hint = tooltipAttributes(t("windowTaskHint." + phase, {name}));
+    const hint = tooltipAttributes(t("windowTaskHint." + (phase === "working" && row.workMatched ? "matched" : phase), {name}));
     if (phase === "working") return '<span class="script-window-work"' + hint + '>' + body + '</span>';
     const attr = phase === "done" ? "data-view-window-reply" : "data-inspect-window";
     return '<button type="button" class="script-window-work" ' + attr + '="' + id + '"' + hint + '>' + body + '</button>';
@@ -1892,6 +1902,16 @@ async function localize() {
   renderTerminalPolicy();
   $("#language").value = language;
   $("#help-link").href = language === "en" ? "/help/en" : "/help";
+  $("#project-version").dataset.tooltip = t("releaseNotes");
+  $("#project-author").textContent = `@${AUTHOR}`;
+  $("#project-author").href = `https://github.com/${AUTHOR}`;
+  $("#project-author").dataset.tooltip = t("authorProfile");
+  $("#project-contact").href = `${PROJECT_URL}/issues`;
+  $("#project-contact").dataset.tooltip = t("contactAuthorHint");
+  const email = $("#project-email");
+  setLabel(email, AUTHOR_EMAIL);
+  email.href = `mailto:${AUTHOR_EMAIL}`;
+  email.dataset.tooltip = t("emailAuthorHint");
 }
 
 async function refresh({includeBrowser = true, signal} = {}) {
@@ -2096,19 +2116,70 @@ async function copyProxyText(text, label) {
   }
 }
 
-function renderEntryCells(node, entry, variants, links, allocation, record) {
+function nodeScriptPairs() {
+  const byFile = new Map();
+  const byEntry = new Map(state.entries.map(entry => [entry.id, []]));
+  for (const environment of state.agentEnvironments || []) {
+    for (const script of environment.scripts) {
+      const link = {environment, script, path: script.file};
+      byFile.set(scriptWindowKey(script.file), link);
+      byEntry.get(script.entryId)?.push(link);
+    }
+  }
+  for (const entry of state.entries) {
+    const pairs = new Map();
+    for (const path of Object.values(entry.agentScripts || {})) {
+      const key = scriptWindowKey(path);
+      const link = byFile.get(key);
+      const owner = link?.script.entryId;
+      // The known entry takes precedence when two launcher prefixes overlap.
+      if (owner && owner !== entry.id && byEntry.has(owner)) continue;
+      pairs.set(key, {...link, path, listed: true});
+    }
+    // Keep scanned BATs in creation order, followed by catalog-only records.
+    const registered = byEntry.get(entry.id).sort((a, b) =>
+      a.script.created.localeCompare(b.script.created) || a.path.localeCompare(b.path));
+    for (const link of registered) {
+      const key = scriptWindowKey(link.path);
+      if (!pairs.has(key)) pairs.set(key, link);
+    }
+    byEntry.set(entry.id, Array.from(pairs.values()));
+  }
+  return byEntry;
+}
+
+function renderEntryRows(node, entry, variants, pairs, allocation, record, identity) {
   const origin = variants > 1 ? `<small>${escapeHtml(nodeAddress(node))}</small>` : "";
   const allocate = portAllocation(node, entry, allocation);
-  const ports = `<td class="entry-endpoints" data-column="${escapeHtml(t("localAddressColumn"))}">${origin}${entry ? entryPorts(entry, record) : ""}${allocate}</td>`;
-  if (!entry) return `${ports}<td></td><td></td>`;
-  const scripts = Object.values(entry.agentScripts || {});
-  const files = scripts.length ? `<ul class="launcher-files">${scripts.map(path =>
-    `<li class="script-name">${scriptRecord(path, {stem: entry.launcherStem, agent: entry.agentScriptAgents?.[path], removable: state.agentScriptDelete})}</li>`).join("")}</ul>` : "";
-  const add = entry.kind === "terminal" && state.agentProfilePathInput
+  const ports = `<td class="entry-endpoints" rowspan="${Math.max(1, pairs.length)}" data-column="${escapeHtml(t("localAddressColumn"))}">${origin}${entry ? entryPorts(entry, record) : ""}${allocate}</td>`;
+  const add = entry?.kind === "terminal" && state.agentProfilePathInput
     ? button("entry-agent", entry.id, "generateAgentScript", {iconOnly: true}) : "";
-  return `${ports}
-    <td class="entry-environments" data-column="${escapeHtml(t("linkedAgentEnvironments"))}">${renderEntryEnvironments(entry, links)}</td>
-    <td class="entry-files" data-column="${escapeHtml(t("agentLauncherColumn"))}">${add || files ? `<div class="entry-launchers">${add}${files}</div>` : ""}</td>`;
+  return (pairs.length ? pairs : [null]).map((pair, index) => {
+    const first = index === 0;
+    const environment = pair?.environment;
+    let label = "";
+    if (environment) {
+      const directory = environmentDirectory(environment);
+      label = `<div class="entry-environment">${environmentLink(environment)}<small class="environment-path"${tooltipAttributes(directory)}>${escapeHtml(directory)}</small></div>`;
+    } else if (entry?.kind === "terminal") {
+      label = `<small>${t(pair ? "scriptEnvironmentUnknown" : "noLinkedAgentEnvironments")}</small>`;
+    }
+    let file = "";
+    if (pair) {
+      const status = pair.script?.status;
+      const missing = status === "fileMissing";
+      const warning = status && status !== "ready" ? `<small class="warn">${t("environmentScript." + status)}</small>` : "";
+      const launcher = scriptRecord(pair.path, {stem: entry.launcherStem,
+        agent: environment?.agent || entry.agentScriptAgents?.[pair.path], missing,
+        removable: pair.listed && !missing && state.agentScriptDelete});
+      file = `<div class="pair-file script-name">${launcher}${warning}</div>`;
+    }
+    const control = first ? add : "";
+    return `<tr class="${first && identity ? "node-row " : ""}${first && entry ? "node-entry " : ""}${pair ? "script-pair" : ""}">
+      ${first ? identity + ports : ""}
+      <td class="entry-environments" data-column="${escapeHtml(t("linkedAgentEnvironments"))}">${label}</td>
+      <td class="entry-files" data-column="${escapeHtml(t("agentLauncherColumn"))}">${control || file ? `<div class="entry-launchers">${control}${file}</div>` : ""}</td></tr>`;
+  }).join("");
 }
 
 function testTime(record, full = false) {
@@ -2259,26 +2330,6 @@ function renderNodeNote(node) {
   return node.note ? `<div class="node-note">${linkifyNodeNote(node.note)}</div>` : "";
 }
 
-function linkedAgentEnvironments(entries) {
-  const ids = new Set(entries.map(entry => entry.id));
-  return (state.agentEnvironments || []).map(environment => ({
-    environment, scripts: environment.scripts.filter(script => ids.has(script.entryId)),
-  })).filter(link => link.scripts.length);
-}
-
-function renderEntryEnvironments(entry, links) {
-  if (!state.agentEnvironments || entry.kind !== "terminal") return "";
-  const content = links.flatMap(({environment, scripts}) => {
-    const linked = scripts.filter(script => script.entryId === entry.id);
-    if (!linked.length) return [];
-    const status = linked.some(script => script.status === "ready") ? "" : t("agentLauncherNeedsUpdate");
-    const path = environment.directory || environment.home || "";
-    return `<div class="entry-environment">${environmentLink(environment)}${path ?
-      `<small class="environment-path"${tooltipAttributes(path)}>${escapeHtml(path)}</small>` : ""}${status ? `<small class="warn">${status}</small>` : ""}</div>`;
-  }).join("");
-  return content || `<small>${t("noLinkedAgentEnvironments")}</small>`;
-}
-
 function entryTestStatus(entry, record) {
   if (!record) return "untested";
   if (testIsStale(record)) return "stale";
@@ -2311,9 +2362,9 @@ function orderedNodeVariants() {
 
 function nodeGroups() {
   const groups = orderedNodeVariants();
+  const pairs = nodeScriptPairs();
   return Array.from(groups, ([host, variants], index) => {
     const entries = variants.flatMap(({entries}) => entries);
-    const links = linkedAgentEnvironments(entries);
     const records = new Map(entries.map(entry => [entry.id, readTestResult(entry.id)]));
     const entryStatuses = new Map(entries.map(entry => [entry.id, entryTestStatus(entry, records.get(entry.id))]));
     const statuses = [...entryStatuses.values()];
@@ -2322,13 +2373,13 @@ function nodeGroups() {
     const regions = new Set([...records.values()].flatMap(record => [
       record?.result?.location, ...Object.values(record?.result?.locations || {}).map(item => item?.location),
     ]).map(exitRegion).filter(Boolean));
-    return {host, variants, number: groups.size - index, entries, links, records, entryStatuses, status, regions};
+    return {host, variants, number: groups.size - index, entries, pairs, records, entryStatuses, status, regions};
   });
 }
 
 function matchingNodeGroups(groups, query) {
   const words = query ? query.split(/\s+/) : [];
-  return groups.filter(({host, variants, links, records, status, regions}) => {
+  return groups.filter(({host, variants, pairs, records, status, regions}) => {
     if (nodeFilters.region && !regions.has(nodeFilters.region)) return false;
     if (nodeFilters.status && status !== nodeFilters.status) return false;
     if (!words.length) return true;
@@ -2336,13 +2387,16 @@ function matchingNodeGroups(groups, query) {
       const terms = [nodeAddress(node), host, node.username, node.id, node.note];
       for (const entry of entries) {
         const bind = entry.localHost || "127.0.0.1";
-        terms.push(hostPort(bind, entry.socksPort), "SOCKS5", ...Object.values(entry.agentScripts || {}));
+        terms.push(hostPort(bind, entry.socksPort), "SOCKS5");
+        for (const {path, environment} of pairs.get(entry.id)) {
+          terms.push(path);
+          if (environment) terms.push(environmentName(environment), environmentDirectory(environment));
+        }
         if (entry.httpPort) terms.push(hostPort(bind, entry.httpPort), "HTTP");
         terms.push(...testSearchTerms(records.get(entry.id)));
       }
       return terms;
     });
-    for (const {environment} of links) searchable.push(environmentName(environment), environmentDirectory(environment));
     const text = searchable.join(" ").toLowerCase();
     return words.every(word => text.includes(word));
   });
@@ -2396,7 +2450,7 @@ function renderNodeFilters(groups, visible) {
 }
 
 function nodeRows(groups) {
-  return groups.map(({host, variants, number, entries, links, records}) => {
+  return groups.map(({host, variants, number, entries, pairs, records}) => {
     const rows = variants.flatMap(({node, entries}) => {
       if (!entries.length) return [{node, entry: null, allocation: "pair"}];
       const hasTerminal = entries.some(entry => entry.kind === "terminal");
@@ -2405,11 +2459,12 @@ function nodeRows(groups) {
         node, entry, allocation: hasTerminal ? "" : canReuseSocks(entry) ? "http" : !canReuse && index === 0 ? "pair" : "",
       }));
     });
+    const rowCount = rows.reduce((total, {entry}) => total + (pairs.get(entry?.id)?.length || 1), 0);
     const oneNode = variants.length === 1 ? variants[0].node : null;
     const region = headingExitRegion(records);
     const results = list => `<div aria-live="polite" class="node-tests">${list.map(entry =>
       renderTest(entry, records.get(entry.id), list.length > 1, region)).join("")}</div>`;
-    const identity = `<th class="node-identity" rowspan="${rows.length}" scope="rowgroup">
+    const identity = `<th class="node-identity" rowspan="${rowCount}" scope="rowgroup">
       ${nodeHeading(host, oneNode, entries, records, String(number).padStart(2, "0"), region, groups.length > 1)}
       ${oneNode ? results(entries) + renderNodeNote(oneNode) : variants.map(({node, entries}) => `<div class="node-variant">
         ${nodeHeading(nodeAddress(node), node, entries, records)}
@@ -2418,7 +2473,7 @@ function nodeRows(groups) {
       </div>`).join("")}
     </th>`;
     return `<tbody class="node-group" data-node-host="${escapeHtml(host)}">${rows.map(({node, entry, allocation}, i) =>
-      `<tr class="${i === 0 ? "node-row " : ""}${entry ? "node-entry" : ""}">${i === 0 ? identity : ""}${renderEntryCells(node, entry, variants.length, links, allocation, records.get(entry?.id))}</tr>`).join("")}</tbody>`;
+      renderEntryRows(node, entry, variants.length, pairs.get(entry?.id) || [], allocation, records.get(entry?.id), i === 0 ? identity : "")).join("")}</tbody>`;
   });
 }
 

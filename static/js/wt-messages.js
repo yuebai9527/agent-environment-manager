@@ -505,8 +505,10 @@ const wtHistory = (() => {
     });
     const body = item.images.reduce((value, image) => value.replaceAll('"' + image.path + '"', "")
       .replaceAll("'" + image.path + "'", "").replaceAll(image.path, ""), item.body).trim();
+    const status = item.reply || item.matchState === "waiting" ? "received" : item.status;
     return '<article data-message-id="' + item.id + '"><div class="wt-message-meta">' + logoSlot(item.window) +
-      '<time' + tooltipAttributes(when) + '>' + escapeHtml(analysis() || compact ? when : when.slice(-8)) + '</time><span class="wt-' + item.status + '">' + t("wtStatus." + item.status) +
+      '<time' + tooltipAttributes(when) + '>' + escapeHtml(analysis() || compact ? when : when.slice(-8)) +
+      '</time><span class="wt-' + item.status + '">' + t("wtStatus." + status) +
       '</span><div class="wt-message-actions">' +
       control("favorite", "star", item.favorite ? "wtUnstar" : "wtStar", ' aria-pressed="' + !!item.favorite + '"') +
       control("copy", "copy", "wtCopy") +

@@ -15,9 +15,11 @@ import tempfile
 import threading
 import time
 import tkinter as tk
+import uuid
 
 from agent_windows import COMPOSER_SELECTED_PROPERTY, COMPOSER_TARGET_PROPERTY, WindowsDesktop
 from wt_attachments import AttachmentStrip
+from wt_delivery import valid_submission
 from wt_messages import MessageHistory
 from wt_toast import COMPOSER_BACKGROUND, COMPOSER_BORDER, COMPOSER_TEXT, EMOJI_SIZE, TerminalToast, emoji_rgb
 
@@ -282,13 +284,8 @@ $hash = [Security.Cryptography.SHA256]::Create()
     return text if result.returncode == 0 and re.fullmatch(r"[A-Za-z0-9+/]{43}=", text) else ""
 
 
-def valid_submission(text):
-    return (isinstance(text, str) and bool(text.strip()) and len(text) <= 4000
-            and not any(ord(c) < 32 and c != "\n" or ord(c) == 127 for c in text))
-
-
 class TerminalDelivery:
-    """The desktop editor and the inline editor use the same guarded keystrokes."""
+    """Foreground delivery for terminals without a supported Agent binding."""
 
     def __init__(self, root, target):
         self.root = root
@@ -379,8 +376,10 @@ class Composer(TerminalDelivery):
         self.target = None
         self.dismiss = None
         self.pending_submit = None
+        self.jobs = {}
         self.toast_anchor = None
         self.notification = TerminalToast()
+        self.delivery_warnings = TerminalToast("ProxyDeskDeliveryWarning")
         self.reply_notification = TerminalToast("ProxyDeskAgentReplyToast")
         self.wrapper = None
         self.pointer = None
@@ -402,6 +401,10 @@ class Composer(TerminalDelivery):
         surface.pack(fill="both", expand=True, padx=2, pady=2)
         heading = tk.Frame(surface, bg=background)
         heading.pack(fill="x")
+        self.pin_button = tk.Button(heading, font=("Segoe MDL2 Assets", -16),
+                                    relief="flat", borderwidth=0, padx=4, pady=2, cursor="hand2",
+                                    command=self.toggle_pin)
+        self.pin_button.pack(side="right", anchor="n", padx=(6, 0))
         self.emoji_label = tk.Label(heading, bg=background, font=("Segoe UI Emoji", 17), borderwidth=0)
         self.emoji_image = None
         self.title = tk.Label(heading, anchor="w", justify="left", bg=background, fg=text_color,
@@ -413,13 +416,16 @@ class Composer(TerminalDelivery):
         self.text.pack(fill="both", expand=True, pady=(6, 4))
         self.attachments = AttachmentStrip(self, surface)
         footer = tk.Frame(surface, bg=background)
-        footer.pack(fill="x")
+        footer.pack(side="bottom", fill="x", before=self.text)
         grip = tk.Canvas(footer, width=19, height=18, bg=background, highlightthickness=0, cursor="size_nw_se")
         grip.pack(side="right", anchor="s", padx=(5, 0))
         for offset in (0, 4, 8):
             grip.create_line(4 + offset, 15, 16, 3 + offset, fill=border, width=1)
         self.hint = tk.Label(footer, anchor="w", justify="left", bg=background, fg=text_color, wraplength=360)
         self.hint.pack(side="left", fill="x", expand=True)
+        self.pin_hint = tk.Label(footer, anchor="w", bg=background, fg=text_color)
+        self.pin_button.bind("<Enter>", lambda _: self.pin_hint.place(in_=self.hint, relwidth=1, relheight=1))
+        self.pin_button.bind("<Leave>", lambda _: self.pin_hint.place_forget())
         for handle in (heading, self.emoji_label, self.title, grip):
             kind = "size" if handle is grip else "position"
             if kind == "position":
@@ -428,12 +434,13 @@ class Composer(TerminalDelivery):
             handle.bind("<B1-Motion>", self.move_gesture)
             handle.bind("<ButtonRelease-1>", self.end_gesture)
         grip.bind("<Double-Button-1>", self.reset_size)
-        self.text.bind("<Return>", lambda _: "break")
-        self.text.bind("<KeyRelease-Return>", self.submit)
+        self.text.bind("<Return>", lambda event: self.submit(event) if self.background() else "break")
+        self.text.bind("<KeyRelease-Return>", lambda event: "break" if self.background() else self.submit(event))
         self.text.bind("<Shift-Return>", lambda _: None)
         self.text.bind("<Shift-KeyRelease-Return>", lambda _: "break")
         self.text.bind("<<Paste>>", self.paste)
         self.text.bind("<<Modified>>", self.text_changed)
+        root.bind("<Alt-p>", self.toggle_pin)
         root.bind("<Escape>", lambda _: self.hide())
         root.bind("<Leave>", self.on_leave)
         root.bind("<Enter>", self.on_enter)
@@ -491,10 +498,13 @@ class Composer(TerminalDelivery):
             if target is None:
                 self.hide(restore=False)
                 self.notification.close_all()
+                self.delivery_warnings.close_all()
                 self.reply_notification.close_all()
                 self.root.destroy()
                 return
-            if target.get("notification") == "reply":
+            if target.get("notification") == "delivery":
+                self.delivery_result(target)
+            elif target.get("notification") == "reply":
                 self.show_reply_notification(target)
             elif target.get("notification") == "forget":
                 if self.target and self.target["id"] == target["id"]:
@@ -504,11 +514,46 @@ class Composer(TerminalDelivery):
             else:
                 self.show(target)
 
+    def update_pin(self):
+        pinned = self.layout.get("pinned", False)
+        self.pin_button.configure(text="\ue842" if pinned else "\ue840",
+                                  bg="#2055a5" if pinned else "#eaf3ff", fg="white" if pinned else "#17467f",
+                                  activebackground="#174685" if pinned else "#ffffff",
+                                  activeforeground="white" if pinned else "#103f93")
+        if self.target["english"]:
+            label = "Unpin input" if pinned else "Keep input open"
+        else:
+            label = "取消固定，移开鼠标自动收起" if pinned else "固定输入框，移开鼠标保持显示"
+        self.pin_hint.configure(text=label + "  ·  Alt+P")
+
+    def toggle_pin(self, _=None):
+        if not self.target or self.busy:
+            return "break"
+        self.on_enter(None)
+        if self.layout.get("pinned"):
+            del self.layout["pinned"]
+        else:
+            self.layout["pinned"] = True
+        self.update_pin()
+        self.save_layout()
+        self.text.focus_set()
+        if self.pointer_timer is not None:
+            self.root.after_cancel(self.pointer_timer)
+        self.pointer = None
+        self.track_pointer()
+        return "break"
+
     def track_pointer(self):
         self.pointer_timer = None
         if not self.target or self.busy:
             return
-        if self.target and not self.busy and not self.gesture and not self.attachments.viewer:
+        if self.layout.get("pinned"):
+            if not self.owns_target():
+                self.hide(restore=False)
+                return
+            self.pointer_timer = self.root.after(1000, self.track_pointer)
+            return
+        if not self.gesture and not self.attachments.viewer:
             pointer = self.root.winfo_pointerxy()
             if pointer != self.pointer:
                 self.on_leave(None)
@@ -547,6 +592,8 @@ class Composer(TerminalDelivery):
                             if self.reply_notification.handle == window else None)
 
     def show(self, target):
+        if target["id"] in self.jobs:
+            return
         self.hide(restore=False)
         self.notification.close()
         self.toast_anchor = None
@@ -557,12 +604,15 @@ class Composer(TerminalDelivery):
         stored = self.layouts.get(target["id"], {})
         self.layout = {}
         if isinstance(stored, dict):
+            if stored.get("pinned") is True:
+                self.layout["pinned"] = True
             for key in ("position", "size"):
                 pair = stored.get(key)
                 if (isinstance(pair, list) and len(pair) == 2
                         and all(type(value) is int and -100_000 <= value <= 100_000 for value in pair)
                         and (key == "position" or (pair[0] >= self.MIN_WIDTH and pair[1] >= self.MIN_HEIGHT))):
                     self.layout[key] = pair
+        self.update_pin()
         rgba = base64.b64decode(target.get("emojiPreview", ""))
         target["emojiPixels"] = rgba if len(rgba) == EMOJI_SIZE * EMOJI_SIZE * 4 else b""
         self.emoji_image = None
@@ -575,7 +625,7 @@ class Composer(TerminalDelivery):
             self.emoji_label.pack(side="left", before=self.title, padx=(0, 6))
         else:
             self.emoji_label.pack_forget()
-        self.title.configure(wraplength=334 if glyph or self.emoji_image else 380)
+        self.wrap_heading(self.layout.get("size", [self.WIDTH])[0])
         self.title.configure(text=" · ".join(filter(None, (target["alias"], target["title"]))))
         self.hint.configure(text=("Enter to send   ·   Shift+Enter for a new line   ·   Esc to close"
                                  if target["english"] else "Enter 发送　·　Shift+Enter 换行　·　Esc 收起"))
@@ -637,6 +687,12 @@ class Composer(TerminalDelivery):
         self.apply_geometry(x, y, width, height)
         self.text.see("insert")
 
+    def wrap_heading(self, width):
+        reserved = 30 + self.pin_button.winfo_reqwidth() + 6
+        if self.target.get("emoji") or self.emoji_image:
+            reserved += self.emoji_label.winfo_reqwidth() + 6
+        self.title.configure(wraplength=max(160, width - reserved))
+
     def apply_geometry(self, x, y, width, height, point=None):
         area = monitor_work_area(*(point or (x, y)))
         if area:
@@ -644,7 +700,7 @@ class Composer(TerminalDelivery):
             height = min(height, area.bottom - area.top)
             x = max(area.left, min(x, area.right - width))
             y = max(area.top, min(y, area.bottom - height))
-        self.title.configure(wraplength=max(160, width - (78 if self.target.get("emoji") or self.emoji_image else 30)))
+        self.wrap_heading(width)
         self.hint.configure(wraplength=max(160, width - 56))
         # The explicit plus signs keep negative monitor coordinates absolute.
         self.root.geometry(f"{width}x{height}+{x}+{y}")
@@ -788,6 +844,7 @@ class Composer(TerminalDelivery):
 
     def hide(self, restore=True, keep=True, *, already_cleared=False):
         self.record_submission("uncertain")
+        self.pin_hint.place_forget()
         if self.pointer_timer:
             self.root.after_cancel(self.pointer_timer)
             self.pointer_timer = None
@@ -817,31 +874,35 @@ class Composer(TerminalDelivery):
         self.root.withdraw()
         self.target = None
 
-    def toast(self, english, chinese, timeout=0, tone="sending"):
-        message = english if self.target["english"] else chinese
-        emoji = self.target.get("emojiPixels", b"")
-        if not emoji and self.target.get("emoji"):
-            message = f"{self.target['emoji']} {message}"
-        width, height = max(205, len(message) * (8 if self.target["english"] else 16) + 76), 54
+    def toast(self, english, chinese, timeout=0, tone="sending", *, target=None, anchor=None):
+        target = target or self.target
+        anchor = anchor or self.toast_anchor
+        message = english if target["english"] else chinese
+        emoji = target.get("emojiPixels", b"")
+        if not emoji and target.get("emoji"):
+            message = f"{target['emoji']} {message}"
+        width, height = max(205, len(message) * (8 if target["english"] else 16) + 76), 54
         if emoji:
             width += EMOJI_SIZE + 2
         if tone == "warning":
             width += 40
-        if self.toast_anchor:
-            left, top, editor_width, editor_height = self.toast_anchor
+        if anchor:
+            left, top, editor_width, editor_height = anchor
             area = monitor_work_area(left + editor_width // 2, top + editor_height // 2)
             if area:
                 width = min(width, area.right - area.left)
-            x, y = notification_position(self.toast_anchor, width, height)
+            x, y = notification_position(anchor, width, height)
         else:
-            x, y, *below = self.target["anchor"]
+            x, y, *below = target["anchor"]
             x, y = visible_position(x, y, width, height, *below)
-        window = self.notification.show(message, tone, x, y, width, height, emoji)
+        notifications = self.delivery_warnings if tone == "warning" and target is not self.target else self.notification
+        window = notifications.show(message, tone, x, y, width, height, emoji)
         if window and timeout and tone != "warning":
             def dismiss():
                 if self.notification.handle == window:
                     self.notification.close()
             self.root.after(timeout, dismiss)
+        return window
 
     def on_enter(self, _):
         if self.dismiss is not None:
@@ -857,15 +918,19 @@ class Composer(TerminalDelivery):
         return (left - 12 <= x <= left + self.root.winfo_width() + 12
                 and top - 12 <= y <= top + self.root.winfo_height() + 12)
 
+    def should_dismiss(self):
+        return (self.target and not self.layout.get("pinned") and not self.busy
+                and not self.gesture and not self.attachments.viewer and not self.pointer_inside())
+
     def on_leave(self, _):
-        if not self.target or self.busy or self.gesture or self.attachments.viewer or self.pointer_inside():
+        if not self.should_dismiss():
             self.on_enter(None)
         elif self.dismiss is None:
             self.dismiss = self.root.after(300, self.dismiss_if_outside)
 
     def dismiss_if_outside(self):
         self.dismiss = None
-        if self.target and not self.busy and not self.gesture and not self.attachments.viewer and not self.pointer_inside():
+        if self.should_dismiss():
             self.hide(restore=self.desktop.active_window() == self.wrapper)
 
     def fail(self, english, chinese):
@@ -875,7 +940,55 @@ class Composer(TerminalDelivery):
         self.hint.configure(text=english if self.target["english"] else chinese)
         self.busy = False
 
+    def background(self):
+        return self.target and self.target.get("deliveryToken")
+
+    def submit_background(self, text):
+        target = self.target
+        identifier = target["id"]
+        if identifier in self.unsaved_drafts:
+            self.busy = False
+            return
+        job = uuid.uuid4().hex
+        event = {"id": identifier, "send": True, "job": job, "token": target["deliveryToken"],
+                 "revision": self.history.revision(text)}
+        self.hide(restore=False)
+        window = self.toast("Sending in background…", "正在后台发送…", target=target)
+        self.jobs[identifier] = (job, target, self.toast_anchor, window)
+        try:
+            print(json.dumps(event), file=sys.stdout, flush=True)
+        except (OSError, ValueError):
+            self.delivery_result(event)
+            return
+        self.root.after(15000, self.delivery_result, event)
+
+    def delivery_result(self, event):
+        identifier = event["id"]
+        pending = self.jobs.get(identifier)
+        if not pending or pending[0] != event["job"]:
+            return
+        _, target, anchor, window = self.jobs.pop(identifier)
+        latest = window and self.notification.handle == window
+        if latest:
+            self.notification.close()
+        if event.get("status") == "sent":
+            self.drafts.pop(identifier, None)
+            if latest:
+                self.toast("Submit key sent", "已发送提交键", 1400, "sent", target=target, anchor=anchor)
+            return
+        name = (target.get("alias") or target["title"])[:24]
+        if event.get("status") == "failed":
+            english, chinese = "Not sent. Check Agent. Draft kept.", "未发送，请检查 Agent。已保留草稿。"
+        else:
+            english, chinese = "Unconfirmed. Check WT before retrying.", "提交未确认，请先检查终端，避免重复发送。"
+        if self.target:
+            # Don't cover the editor of a new conversation with an earlier failure.
+            anchor = (anchor[0], self.root.winfo_rooty() + self.root.winfo_height() + 8, anchor[2], 54)
+        self.toast(name + " · " + english, name + " · " + chinese, tone="warning", target=target, anchor=anchor)
+
     def submit(self, _):
+        if not self.target:
+            return "break"
         text = self.text.get("1.0", "end-1c")
         if self.busy or self.attachments.viewer or not text.strip():
             return "break"
@@ -884,11 +997,14 @@ class Composer(TerminalDelivery):
             return "break"
         self.persist_draft()
         self.busy = True
-        self.submission = text
-        self.submission_started = time.time_ns() // 1_000_000
         self.on_enter(None)
         self.toast_anchor = (self.root.winfo_rootx(), self.root.winfo_rooty(),
                              self.root.winfo_width(), self.root.winfo_height())
+        if self.background():
+            self.submit_background(text)
+            return "break"
+        self.submission = text
+        self.submission_started = time.time_ns() // 1_000_000
         hwnd = self.target["hwnd"]
         self.focus_target()
         self.root.withdraw()

@@ -27,7 +27,22 @@
       <button type="button" id="terminal-policy" data-icon="shield" data-i18n="repairTerminalPolicy"></button>
       <button type="button" id="stop-workbench" class="hidden" data-icon="power" data-i18n="stopWorkbench"></button>
     </div>
-    <div class="sidebar-bottom"><span class="local-mark">127.0.0.1</span><p data-i18n="localOnly"></p><label for="language" data-i18n="language"></label><select id="language"><option value="zh">简体中文</option><option value="en">English</option></select></div>
+    <div class="sidebar-bottom">
+      <div class="sidebar-info">
+        <span class="local-mark">127.0.0.1</span>
+        <a id="project-version" target="_blank" rel="noopener noreferrer"></a>
+      </div>
+      <p data-i18n="localOnly"></p>
+      <div class="sidebar-language">
+        <label for="language" data-i18n="language"></label>
+        <select id="language"><option value="zh">简体中文</option><option value="en">English</option></select>
+      </div>
+      <div class="sidebar-author">
+        <a id="project-author" target="_blank" rel="noopener noreferrer"></a>
+        <a id="project-contact" target="_blank" rel="noopener noreferrer" data-icon="external" data-i18n="contactAuthor"></a>
+      </div>
+      <a id="project-email" data-icon="mail" rel="noreferrer"></a>
+    </div>
   </aside>
   <main>
     <div id="workbench-connection" class="notice pending-notice hidden" role="status"></div>

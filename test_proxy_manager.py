@@ -1605,11 +1605,17 @@ class ManagerTests(unittest.TestCase):
             start = time.time_ns() // 1_000_000
             tracker.submitted(key, 70, 35, "sent", start)
             self.assertEqual(tracker.snapshot[0]["workState"], "working")
+            self.assertFalse(tracker.snapshot[0]["workMatched"])
+            tracker.message_progress(key, 34, "waiting")
+            self.assertFalse(tracker.snapshot[0]["workMatched"])
+            tracker.message_progress(key, 35, "waiting")
+            self.assertTrue(tracker.snapshot[0]["workMatched"])
             tracker.raw_foreground_since -= 10
             hook.return_value = (start+5, "")
             tracker.scan()
             self.assertFalse(tracker.snapshot[0]["unreadReply"])
             self.assertEqual(tracker.snapshot[0]["workState"], "done")
+            self.assertFalse(tracker.snapshot[0]["workMatched"])
             self.manager.window_messages(dict(operation="read",window=key,at=start+5))
             tracker.acknowledge_work(key, start)
             tracker.scan()
@@ -1647,6 +1653,59 @@ class ManagerTests(unittest.TestCase):
         self.assertEqual(window_work(row,"Fix waiting for approval text",0,6000)["state"],"working")
         self.assertEqual(window_work(row,"Codex",0,190000)["state"],"unknown")
         self.assertEqual(window_work(row,"Codex",191000,192000)["state"],"done")
+
+    def test_codex_title_activity_without_a_session_expires_after_a_quiet_title(self):
+        from agent_windows import window_work
+        row = {"profile": ["codex", str(self.root)], "title": "Codex"}
+        row["work"] = window_work(row, "Codex ⠙", 0, 1000)
+        row["title"] = "Codex ⠙"
+        row["work"] = window_work(row, "Codex", 0, 2000)
+        row["title"] = "Codex"
+        self.assertEqual(window_work(row, "Codex", 0, 9999)["state"], "working")
+        self.assertEqual(window_work(row, "Codex", 0, 10001), {})
+        row["work"]["state"] = "unknown"
+        self.assertEqual(window_work(row, None, 0, 12000)["state"], "unknown")
+        self.assertEqual(window_work(row, "Codex ⠙", 0, 12000)["state"], "working")
+        self.assertEqual(window_work(row, "Codex · Waiting for approval", 0, 12000)["state"], "attention")
+        self.assertEqual(window_work(row, "Codex", 11000, 12000)["state"], "done")
+        row["work"]["message"] = 12
+        row["work"] = window_work(row, "Codex ⠙", 0, 12000)
+        row["title"] = "Codex ⠙"
+        row["work"] = window_work(row, "Codex", 0, 13000)
+        row["title"] = "Codex"
+        self.assertEqual(window_work(row, "Codex", 0, 22000), dict(row["work"], state="unknown", message=12))
+
+    def test_scan_clears_persisted_title_warning_and_keeps_traceable_windows(self):
+        from agent_windows import WindowStream
+        tracker = self.manager.agent_windows
+        sid = str(uuid.uuid4())
+        work = {"state": "unknown", "at": 1000, "quiet": 2000}
+        def register(**overrides):
+            key = uuid.uuid4().hex
+            tracker.managed[key] = dict({"id": key, "file": "test.bat", "started": 1,
+                                         "hwnd": 80 + len(tracker.managed), "title": "Codex",
+                                         "profile": ["codex", str(self.root)], "work": work}, **overrides)
+            return key
+        clear = register()
+        keep = [register(work=dict(work, message=12)), register(replySession=sid),
+                register(arguments="resume " + sid), register(profile=["claude", str(self.root)])]
+        stream = WindowStream()
+        with patch.object(tracker, "desktop") as desktop, patch.object(tracker, "read_reply", return_value=(0, "")):
+            desktop.active_window.return_value = 0
+            desktop.owns.return_value = True
+            desktop.get_property.return_value = None
+            desktop.title.return_value = ""
+            with patch.object(tracker, "tab_titles", return_value={}):
+                tracker.scan()
+            self.assertTrue(all(row["workState"] == "unknown" for row in tracker.snapshot))
+            stream.update(tracker.snapshot)
+            desktop.title.return_value = "Codex"
+            tracker.scan()
+            changes = stream.update(tracker.snapshot)
+        self.assertEqual(tracker.managed[clear]["work"], {})
+        self.assertEqual([(r["id"], r["workState"]) for r in changes["updates"] if "workState" in r], [(clear, "")])
+        self.assertEqual(tracker.managed[keep[0]]["work"], dict(work, message=12))
+        self.assertTrue(all(tracker.managed[key]["work"] == work for key in keep[1:]))
 
     def test_work_fallback_only_accepts_new_replies_in_the_identified_session(self):
         from wt_sessions import terminal_outcome
@@ -1693,6 +1752,217 @@ class ManagerTests(unittest.TestCase):
             self.manager.reply_sync.sync_once()
             self.assertEqual(tracker.snapshot[0]["workState"],expected)
             self.assertNotIn("verified", str(tracker.snapshot))
+
+    def test_long_submission_keeps_syncing_and_finishes_without_another_send(self):
+        from agent_windows import window_work
+        tracker, sync, history = self.manager.agent_windows, self.manager.reply_sync, self.manager.history
+        key, sid = uuid.uuid4().hex, str(uuid.uuid4())
+        start = time.time_ns() // 1_000_000 - 2 * 3_600_000
+        row = dict(id=key, profile=["codex", str(self.root)], arguments="resume " + sid, title="Codex ⠋",
+                   hwnd=77, started=start, file="test.bat")
+        tracker.managed[key] = row
+        tracker.snapshot = [row.copy()]
+        folder = self.root / "sessions" / "2026" / "12" / "24"
+        folder.mkdir(parents=True)
+        path = folder / ("fixture-" + sid + ".jsonl")
+
+        def append(at, kind, **payload):
+            stamp = pm.datetime.fromtimestamp(at / 1000).astimezone().isoformat()
+            with path.open("a", encoding="utf8") as stream:
+                stream.write(json.dumps(dict(timestamp=stamp, type=kind, payload=payload)) + "\n")
+
+        with patch("time.time_ns", return_value=start * 1_000_000):
+            mid = history.record(row, "long task", "sent")
+        tracker.submitted(key, 77, mid, "sent", start)
+        append(start, "session_meta", id=sid)
+        append(start + 100, "event_msg", type="task_started", turn_id="long")
+        append(start + 200, "response_item", type="message", role="user",
+               content=[dict(type="input_text", text="long task")])
+        self.assertEqual(sync.sync_once(), 15)
+        self.assertTrue(tracker.snapshot[0]["workMatched"])
+        silent = dict(row, title="Codex")
+        self.assertEqual(window_work(silent, "Codex", 0, start + 3_600_000)["state"], "working")
+        # Only the live submission can extend the retry period for old history.
+        row["closed"] = True
+        self.assertIsNone(sync.sync_once())
+        row["closed"] = False
+        with patch.dict(row, work=dict(row["work"], message=mid + 1)):
+            self.assertIsNone(sync.sync_once())
+
+        notifications = []
+        tracker.history_observer = notifications.append
+        with patch.object(tracker, "desktop") as desktop, patch.object(tracker, "read_reply", return_value=(0, "")):
+            desktop.owns.return_value = True
+            desktop.active_window.return_value = 0
+            desktop.get_property.return_value = None
+            desktop.title.return_value = "Codex"
+            tracker.scan()
+            self.assertEqual(notifications, [key])
+            self.assertEqual(sync.sync_once(), 2)
+            quiet = row["work"]["quiet"]
+            self.assertEqual(window_work(row, "Codex", 0, quiet + 31_000)["state"], "unknown")
+            with patch("time.time_ns", return_value=(quiet + 10_000) * 1_000_000):
+                tracker.scan()
+                self.assertEqual(notifications, [key])
+                self.assertEqual(tracker.snapshot[0]["workState"], "working")
+                append(quiet + 9500, "event_msg", type="task_complete", turn_id="long", last_agent_message="done")
+                self.assertIsNone(sync.sync_once())
+                tracker.scan()
+        self.assertEqual(tracker.snapshot[0]["workState"], "done")
+        self.assertEqual(history.pending(), [])
+
+    def test_codex_delayed_opening_input_recovers_the_reply_and_window_status(self):
+        from wt_sessions import SessionReader, fingerprint
+        tracker, sync, history = self.manager.agent_windows, self.manager.reply_sync, self.manager.history
+        key, sid = uuid.uuid4().hex, str(uuid.uuid4())
+        row = dict(id=key, profile=["codex", str(self.root)], arguments="resume " + sid,
+                   hwnd=77, started=1, file="test.bat")
+        tracker.managed[key] = row
+        tracker.snapshot = [row.copy()]
+        mid = history.record(row, "opening input", "sent")
+        sent = history.pending()[0]["created"]
+        tracker.submitted(key, 77, mid, "uncertain", sent)
+        folder = self.root / "sessions" / "2026" / "12" / "24"
+        folder.mkdir(parents=True)
+        path = folder / ("fixture-" + sid + ".jsonl")
+
+        def append(delta, kind, **payload):
+            timestamp = pm.datetime.fromtimestamp((sent + delta) / 1000).astimezone().isoformat()
+            with path.open("a", encoding="utf8") as output:
+                output.write(json.dumps(dict(timestamp=timestamp, type=kind, payload=payload)) + "\n")
+
+        append(-1000, "session_meta", id=sid)
+        append(15, "event_msg", type="task_started", turn_id="first")
+        append(37543, "compacted")
+        sync.sync_once()
+        self.assertEqual(tracker.snapshot[0]["workState"], "unknown")
+        append(37895, "response_item", type="message", role="user",
+               content=[dict(type="input_text", text="opening input")])
+        sync.sync_once()
+        self.assertTrue(tracker.snapshot[0]["workMatched"])
+        append(60000, "event_msg", type="user_message", message="later input")
+        append(60862, "event_msg", type="task_complete", turn_id="first", last_agent_message="actual final")
+        sync.sync_once()
+        sync.sync_once()
+        self.assertEqual(tracker.snapshot[0]["workState"], "done")
+        with history.connection() as db:
+            saved = db.execute("SELECT r.body FROM responses r JOIN response_links l ON r.turn=l.turn "
+                               "WHERE l.message=?", (mid,)).fetchall()
+        self.assertEqual([r[0] for r in saved], ["actual final"])
+
+        # A different prompt or a later input in the same turn cannot use the turn's start.
+        requests = [(1, fingerprint("later input"), sent), (2, fingerprint("unrelated"), sent)]
+        self.assertEqual(SessionReader("codex", sid, path).read(requests), {})
+        duplicates = [(mid, fingerprint("opening input"), sent + mid) for mid in (1, 2)]
+        self.assertEqual(SessionReader("codex", sid, path).read(duplicates), {})
+
+        # Older Codex logs can carry the opening prompt only as a user_message.
+        append(100000, "event_msg", type="turn_started", turn_id="second")
+        append(150000, "event_msg", type="user_message", message="event only")
+        append(151000, "event_msg", type="turn_complete", turn_id="second", last_agent_message="second final")
+        reader = SessionReader("codex", sid, path)
+        self.assertEqual(reader.read([(3, fingerprint("event only"), sent + 100000)])[3][2], "second final")
+
+    def test_codex_history_navigation_returns_to_idle_only_for_finished_title_activity(self):
+        from wt_sessions import terminal_outcome
+        tracker = self.manager.agent_windows
+        sync = self.manager.reply_sync
+        key, sid = uuid.uuid4().hex, str(uuid.uuid4())
+        profile = ["codex", str(self.root)]
+        row = dict(id=key, profile=profile, arguments="resume " + sid, hwnd=41, started=1)
+        tracker.managed[key] = row
+        tracker.snapshot = [row.copy()]
+        folder = self.root / "sessions" / "2026" / "12" / "19"
+        folder.mkdir(parents=True)
+        path = folder / ("fixture-" + sid + ".jsonl")
+        now = time.time_ns() // 1_000_000
+        def event(delta, kind="event_msg", **payload):
+            stamp = pm.datetime.fromtimestamp((now + delta) / 1000).astimezone().isoformat()
+            with path.open("a", encoding="utf8") as stream:
+                stream.write(json.dumps(dict(type=kind, payload=payload, timestamp=stamp)) + "\n")
+        event(-30000, "session_meta", id=sid)
+        event(-20000, type="task_complete", last_agent_message="older reply")
+        row["work"] = dict(state="working", at=now, quiet=now+7600)
+        check = lambda delta: sync.check_terminal_outcomes({key: row.copy()}, now+delta)
+        self.assertEqual(check(7600), 2)
+        self.assertEqual(row["work"]["state"], "working")
+        check(9800)
+        self.assertEqual(row["work"], {})
+        self.assertEqual(tracker.snapshot[0]["workState"], "")
+        # Restart with a persisted warning and no corresponding submission.
+        row["work"] = dict(state="unknown", at=now, quiet=now+7600)
+        check(30000)
+        self.assertEqual(row["work"], {})
+        # An unverified send or a shared session must not be cleared by a stale transcript.
+        row["work"] = dict(state="unknown", at=now, quiet=now+7700, message=19)
+        check(32000)
+        self.assertEqual(row["work"]["message"], 19)
+        row["work"] = dict(state="working", at=now, quiet=now+7800)
+        sync.check_terminal_outcomes({key: row.copy(), "other": dict(row, hwnd=42)}, now+10400)
+        self.assertEqual(row["work"]["state"], "working")
+        event(3000, type="task_started", turn_id="new")
+        self.assertIsNone(terminal_outcome(*profile, sid, now))
+        self.assertIsNone(terminal_outcome(*profile, sid, now+6000))
+        check(10400)
+        self.assertEqual(row["work"]["state"], "working")
+        event(4000, type="thread_rolled_back", num_turns=1)
+        original = row.copy()
+        check(10500)
+        self.assertEqual(row["work"], {})
+        # A delayed final event can also resolve a title-only warning.
+        event(15000, type="task_started", turn_id="late")
+        row["work"] = dict(state="unknown", at=now+15000, quiet=now+20000)
+        self.assertEqual(check(29000), 2)
+        self.assertEqual(row["work"]["state"], "unknown")
+        event(30000, type="task_complete", turn_id="late", last_agent_message="late reply")
+        check(31000)
+        self.assertEqual(row["work"]["state"], "done")
+        tracker.submitted(key, 41, 20, "sent", now+32000)
+        tracker.terminal_result(key, original, "idle")
+        self.assertEqual(row["work"]["message"], 20)
+
+    def test_codex_cancel_and_rollback_leave_the_history_and_next_turn_intact(self):
+        tracker, sync, history = self.manager.agent_windows, self.manager.reply_sync, self.manager.history
+        key, sid = uuid.uuid4().hex, str(uuid.uuid4())
+        row = dict(id=key, profile=["codex", str(self.root)], arguments="resume " + sid, hwnd=77, started=1)
+        tracker.managed[key] = row
+        tracker.snapshot = [row.copy()]
+        folder = self.root / "sessions" / "2026" / "12" / "19"
+        folder.mkdir(parents=True)
+        path = folder / ("fixture-" + sid + ".jsonl")
+        def append(kind="event_msg", **payload):
+            stamp = pm.datetime.now().astimezone().isoformat()
+            with path.open("a", encoding="utf8") as stream:
+                stream.write(json.dumps(dict(type=kind, payload=payload, timestamp=stamp)) + "\n")
+        def submit(text):
+            mid = history.record(row, text, "sent")
+            tracker.submitted(key, 77, mid, "sent", time.time_ns() // 1_000_000)
+            append(type="task_started", turn_id=text)
+            append("response_item", type="message", role="user", content=[dict(type="input_text", text=text)])
+            sync.sync_once()
+            return mid
+        append("session_meta", id=sid)
+        first = submit("first")
+        append(type="turn_aborted", reason="interrupted", turn_id="first")
+        sync.sync_once()
+        self.assertEqual(sync.hints[first], (key, "cancelled"))
+        self.assertEqual(row["work"], {})
+        second = submit("second")
+        append(type="turn_aborted", turn_id="second")
+        sync.sync_once()
+        self.assertEqual(row["work"]["state"], "unknown")
+        append(type="thread_rolled_back", num_turns=1)
+        sync.sync_once()
+        self.assertEqual(sync.hints[second], (key, "cancelled"))
+        self.assertEqual(row["work"], {})
+        third = submit("third")
+        tracker.message_progress(key, second, "cancelled")
+        self.assertEqual(row["work"]["message"], third)
+        append(type="task_complete", turn_id="third", last_agent_message="actual answer")
+        sync.sync_once()
+        self.assertEqual(row["work"]["state"], "done")
+        self.assertEqual({record["id"] for record in history.pending()}, {first, second})
+        self.assertEqual(len(history.search()["items"]), 3)
 
     def test_reply_hook_is_idempotent_and_marks_only_its_window_unread(self):
         from agent_reply_signal import install_reply_hook, record_reply
@@ -2167,6 +2437,7 @@ class ManagerTests(unittest.TestCase):
         from wt_composer import Composer
         editor = Composer.__new__(Composer)
         editor.target = {"rowBounds": [-510, 110, -40, 200]}
+        editor.layout = {}
         editor.root = root = Mock()
         root.winfo_rootx.return_value, root.winfo_rooty.return_value = 50, 100
         root.winfo_width.return_value, root.winfo_height.return_value = 500, 200
@@ -2199,6 +2470,44 @@ class ManagerTests(unittest.TestCase):
         move(-150, 201)
         editor.dismiss_if_outside()
         editor.hide.assert_called_once_with(restore=True)
+
+    @unittest.skipUnless(os.name == "nt", "Windows terminal input")
+    def test_composer_pin_cancels_dismissal_and_preserves_each_windows_layout(self):
+        from unittest.mock import Mock
+        from wt_composer import Composer
+        editor = Composer.__new__(Composer)
+        editor.root = root = Mock()
+        editor.target = {"id": "first", "english": False}
+        editor.layout_path = self.root / "layout.json"
+        editor.layout = {"position": [40, 60], "size": [420, 190]}
+        editor.layouts = {"second": {"position": [120, 90]}}
+        editor.dismiss = "closing"
+        editor.pointer_timer = "tracking"
+        editor.busy = editor.gesture = False
+        editor.attachments = Mock(viewer=None)
+        editor.pin_button, editor.pin_hint, editor.text = Mock(), Mock(), Mock()
+        editor.owns_target = Mock(return_value=True)
+        editor.pointer_inside = Mock(return_value=False)
+        editor.hide = Mock()
+        editor.toggle_pin()
+        root.after_cancel.assert_any_call("closing")
+        root.after_cancel.assert_any_call("tracking")
+        editor.on_leave(None)
+        editor.dismiss_if_outside()
+        editor.hide.assert_not_called()
+        self.assertIsNone(editor.dismiss)
+        editor.text.focus_set.assert_called_once()
+        saved = json.loads(editor.layout_path.read_text("utf8"))
+        self.assertTrue(saved["first"]["pinned"])
+        self.assertEqual(saved["second"], {"position": [120, 90]})
+        editor.toggle_pin()
+        root.after.assert_any_call(300, editor.dismiss_if_outside)
+        saved = json.loads(editor.layout_path.read_text("utf8"))
+        self.assertEqual(saved["first"], {"position": [40, 60], "size": [420, 190]})
+        editor.toggle_pin()
+        editor.owns_target.return_value = False
+        editor.track_pointer()
+        editor.hide.assert_called_once_with(restore=False)
 
     @unittest.skipUnless(os.name == "nt", "Windows terminal input")
     def test_native_draft_retries_on_dismiss_after_storage_failure(self):
@@ -2343,6 +2652,131 @@ class ManagerTests(unittest.TestCase):
             reveal.assert_called_once_with(path)
         call("save-draft", text="", caret="1.0", revision=data["revision"])
         self.assertEqual(Path(path).read_bytes(), image)
+
+    def test_background_agent_requires_unique_matching_process_tree(self):
+        import wt_delivery as delivery
+        programs = {1: ("PowerShell.exe", 0), 2: ("cmd.exe", 1), 3: ("node.exe", 2),
+                    4: ("codex.exe", 3), 5: ("claude.exe", 4), 6: ("agy.exe", 8), 8: ("pwsh.exe", 0)}
+        info = {pid: dict(Name=name, ParentProcessId=parent) for pid, (name, parent) in programs.items()}
+        self.assertEqual(delivery.agent_chain(info, 1, "codex"), [4, 3, 2, 1])
+        self.assertEqual(delivery.agent_chain(info, 8, "antigravity"), [6, 8])
+        self.assertIsNone(delivery.agent_chain(info, 1, "claude"))
+        self.assertIsNone(delivery.agent_chain(info, 2, "codex"))
+        info[7] = dict(Name="CODEX.EXE", ParentProcessId=1)
+        self.assertIsNone(delivery.agent_chain(info, 1, "codex"))
+        info[7]["Name"] = "agy.exe"
+        self.assertIsNone(delivery.agent_chain(info, 1, "codex"))
+        self.assertIsNone(delivery.background_agent(dict(profile=["gemini", "qa"])))
+        self.assertTrue(delivery.valid_submission("文本🙂\n" * 1000))
+        for value in ("", " " * 4, "x" * 4001, "\ud800", "\x1b[201~", "a\rb", "\t", None):
+            self.assertFalse(delivery.valid_submission(value))
+
+    def test_background_submit_checks_again_before_enter_and_never_replays(self):
+        from unittest.mock import Mock
+        import wt_delivery as delivery
+        for checks, writes, expected in (
+            ([False], [], "failed"), ([True, False], [True], "uncertain"),
+            ([True, OSError()], [True], "uncertain"), ([True], [False], "uncertain"),
+            ([True, True], [True, False], "uncertain"), ([True, True], [True, True], "sent")
+        ):
+            console = Mock()
+            console.check.side_effect = checks
+            console.write.side_effect = writes
+            with patch.object(delivery.time, "sleep") as pause:
+                self.assertEqual(delivery.submit(console, "中文🙂\nline two"), expected)
+            self.assertEqual(console.check.call_count, len(checks))
+            self.assertEqual(console.write.call_count, len(writes))
+            console.close.assert_called_once()
+            if writes:
+                paste = console.write.call_args_list[0].args[0]
+                chars = b"".join(e.key.char.to_bytes(2, "little") for e in paste)
+                self.assertEqual(chars.decode("utf-16-le"), "\x1b[200~中文🙂\rline two\x1b[201~")
+            if len(checks) == 2:
+                pause.assert_called_once_with(delivery.ENTER_DELAY)
+            if len(writes) == 2:
+                keys = console.write.call_args_list[1].args[0]
+                self.assertEqual([(e.key.vk, e.key.down) for e in keys], [(13, 1), (13, 0)])
+
+    def test_background_console_rejects_changed_agent_shell_and_confirmation(self):
+        from unittest.mock import Mock
+        import wt_delivery as delivery
+        console = delivery.Console.__new__(delivery.Console)
+        pin = dict(console=25, chain=[[4, 123], [1, 987]])
+        console.job = dict(id=uuid.uuid4().hex, hwnd=15, agent="codex", pin=pin)
+        console.handle = 100
+        console.desktop = Mock()
+        console.window = Mock(return_value=25)
+        console.prompt_clear = Mock(return_value=True)
+        def members(values, size):
+            values[0], values[1] = 4, 1
+            return 2
+        console.members = members
+        console.get_mode = Mock(return_value=True)
+        with patch.object(delivery, "identify", return_value=pin) as lookup:
+            self.assertTrue(console.check())
+            lookup.return_value = dict(pin, chain=[[4, 124], [1, 987]])
+            self.assertFalse(console.check())
+            lookup.return_value = pin
+            console.prompt_clear.return_value = False
+            self.assertFalse(console.check())
+            console.prompt_clear.return_value = True
+            console.get_mode.side_effect = lambda _, mode: setattr(mode._obj, "value", 6) or True
+            self.assertFalse(console.check())
+            console.get_mode.side_effect = None
+            console.members = lambda values, size: 0
+            self.assertFalse(console.check())
+        for line in ("  Enter to confirm · Esc to cancel", "❯ 1. Yes, proceed", "❯ 1. Yes", "› Allow once",
+                     "按回车确认", "Select login method"):
+            self.assertRegex(line, delivery.PROMPT_HINT)
+        self.assertNotRegex("› explain how to press Enter to confirm\n? for shortcuts", delivery.PROMPT_HINT)
+
+    def test_background_native_and_web_sends_share_only_the_target_lock(self):
+        import io
+        from unittest.mock import Mock
+        import wt_delivery as delivery
+        m = self.manager
+        tracker = m.agent_windows
+        tracker.desktop = Mock()
+        tracker.desktop.owns.return_value = True
+        tracker.desktop.get_property.return_value = None
+        a, b = uuid.uuid4().hex, uuid.uuid4().hex
+        for hwnd, key, agent in [(1, a, "codex"), (2, b, "claude")]:
+            tracker.managed[key] = dict(id=key, hwnd=hwnd, file="QA.bat", started=1, profile=[agent, "qa"])
+            m.history.save_draft(key, "message " + key)
+        tracker.snapshot = list(tracker.managed.values())
+        tracker.history_observer = Mock()
+        process = m.window_composer = Mock()
+        process.poll.return_value = None
+        process.stdin = io.BytesIO()
+        tokens = {key: m.chat_token(tracker.managed[key]) for key in (a, b)}
+        def send(key):
+            return m.window_messages(dict(operation="send", window=key, token=tokens[key], text="message " + key))
+        def deliver(desktop, row, text):
+            self.assertEqual(text, "message " + row["id"])
+            self.assertTrue(tracker.delivery_busy(a))
+            if row["id"] == b:
+                self.assertTrue(tracker.delivery_busy(b))
+                return "uncertain"
+            with self.assertRaisesRegex(pm.ManagerError, "chat_busy"):
+                send(a)
+            self.assertEqual(send(b)["status"], "uncertain")
+            return "sent"
+        update = dict(id=a, job=uuid.uuid4().hex, token=tokens[a], revision=m.history.revision("message " + a))
+        with patch.object(delivery, "deliver", side_effect=deliver) as worker:
+            m.send_composer_draft(process, dict(update, revision="stale"))
+            worker.assert_not_called()
+            m.send_composer_draft(process, update)
+            m.send_composer_draft(process, update)
+            self.assertEqual(worker.call_count, 2)
+            tracker.managed[b]["profile"] = ["gemini", "qa"]
+            with self.assertRaisesRegex(pm.ManagerError, "chat_changed"):
+                send(b)
+        tracker.desktop.active_window.assert_not_called()
+        statuses = [json.loads(line)["status"] for line in process.stdin.getvalue().splitlines()]
+        self.assertEqual(statuses, ["failed", "sent", "failed"])
+        self.assertEqual(m.history.draft_ids(), {b})
+        self.assertFalse(tracker.delivering)
+        self.assertFalse(any(item["delivering"] for item in tracker.snapshot))
 
     def test_inline_worker_rechecks_focus_and_only_returns_to_the_original_browser(self):
         from unittest.mock import Mock
@@ -2503,6 +2937,12 @@ class ManagerTests(unittest.TestCase):
         try:
             with opener.open(base + "/api/health") as response:
                 self.assertEqual(json.load(response)["app"], "socks2vless-manager")
+            with opener.open(base + "/api/session") as response:
+                version = json.load(response)["version"]
+                self.assertEqual(version, pm.PRODUCT_VERSION)
+                self.assertRegex(version, r"^v\d+\.\d+\.\d+(?:-[\w.-]+)?$")
+                if os.environ.get("GITHUB_REF_TYPE") == "tag":
+                    self.assertEqual(version, os.environ["GITHUB_REF_NAME"])
             for headers in ({"Content-Type": "application/json"},
                             {"Content-Type": "application/json", "X-Manager-Token": "test-token", "Origin": "https://example.com"}):
                 req = urllib.request.Request(base + "/api/parse", data=b"{}", headers=headers)

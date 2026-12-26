@@ -37,6 +37,7 @@ from agent_windows import (
 )
 from antigravity_acp import APP_DATA_DIR as ACP_DATA_DIR
 from wt_messages import MessageHistory
+import wt_delivery
 from wt_sessions import ReplySync
 from workbench_diagnostics import Diagnostics, trace_event
 from null_browser import (
@@ -65,6 +66,7 @@ DEFAULT_PORT = 18765
 DEFAULT_CORE = Path(r"D:\v2rayN-With-Core\bin\Xray\xray.exe")
 CORE_PATH_FILE = "chain-new.xray-path"
 PRODUCT_NAME = "Agent环境管理器"
+PRODUCT_VERSION = "v0.4.0"
 PRODUCT_ICON = ROOT / "static" / "img" / "ai-environment-manager.ico"
 UPSTREAM_TAG = "v2rayn"
 UPSTREAM_TEST_RESULTS = "upstream-test-results.json"
@@ -411,7 +413,6 @@ class Manager:
         self.upstream_verification = None
         self.window_composer = None
         self.inline_delivery = threading.Lock()
-        self.inline_target = None
         self.window_language = "zh"
         self.agent_windows = AgentWindows(self.root / ".proxy-manager-agent-windows.json",
                                           lambda path, data: atomic_write(path, encode_json(data)), terminal_tab_titles)
@@ -669,7 +670,8 @@ class Manager:
 
     @staticmethod
     def chat_token(row):
-        value = (row["id"], row.get("hwnd"), row.get("stateToken"), row.get("started"))
+        value = (row["id"], row.get("hwnd"), row.get("stateToken"), row.get("started"),
+                 wt_delivery.background_agent(row))
         return hashlib.sha256(repr(value).encode()).hexdigest()
 
     def chat_target(self, identifier, token):
@@ -683,9 +685,11 @@ class Manager:
         return row
 
     def deliver_inline(self, row, text):
-        """Only pass an already validated, owned window to the isolated clipboard worker."""
+        """Choose one delivery path before writing anything to the verified window."""
         tracker, hwnd = self.agent_windows, row["hwnd"]
         desktop = tracker.desktop
+        if wt_delivery.background_agent(row):
+            return wt_delivery.deliver(desktop, row, text)
         previous = desktop.active_window()
         browser = desktop.owner_executable(previous) if previous else None
         restore = browser and Path(browser).name.lower() in {
@@ -712,15 +716,19 @@ class Manager:
                 desktop.focus(previous)
 
     def send_inline(self, identifier, payload):
-        from wt_composer import valid_submission
         text = payload.get("text")
-        if not valid_submission(text):
+        if not wt_delivery.valid_submission(text):
             raise ManagerError("chat_invalid")
-        if not self.inline_delivery.acquire(False):
+        if not self.agent_windows.set_delivery(identifier, True):
             raise ManagerError("chat_busy", status=409)
+        foreground = False
         try:
-            self.inline_target = identifier
             row = self.chat_target(identifier, payload.get("token"))
+            background = bool(wt_delivery.background_agent(row))
+            if not background:
+                foreground = self.inline_delivery.acquire(False)
+                if not foreground:
+                    raise ManagerError("chat_busy", status=409)
             # No retry may submit a stale (or already delivered) draft.
             if self.history.draft(identifier)[0] != text:
                 raise ManagerError("chat_conflict", status=409)
@@ -735,10 +743,11 @@ class Manager:
             self.refresh_message_counts()
             if self.agent_windows.history_observer:
                 self.agent_windows.history_observer(identifier)
-            return {"status": status, "id": mid}
+            return {"status": status, "id": mid, "background": background}
         finally:
-            self.inline_target = None
-            self.inline_delivery.release()
+            if foreground:
+                self.inline_delivery.release()
+            self.agent_windows.set_delivery(identifier, False)
 
     def chat_operation(self, operation, payload):
         from wt_images import image_refs, render_image, reveal_image
@@ -789,7 +798,7 @@ class Manager:
             if (not isinstance(text, str) or len(text) > 64000 or not isinstance(caret, str)
                     or not re.fullmatch(r"\d{1,6}\.\d{1,6}", caret) or not isinstance(revision, str)):
                 raise ManagerError("invalid_request")
-            if self.inline_target == identifier or (not row.get("closed") and tracker.composing(row["hwnd"])):
+            if tracker.delivery_busy(identifier) or (not row.get("closed") and tracker.composing(row["hwnd"])):
                 raise ManagerError("chat_busy", status=409)
             try:
                 self.history.save_draft(identifier, text, caret, expected=revision)
@@ -904,7 +913,7 @@ class Manager:
             identifier = payload.get("id")
             if not isinstance(identifier, str) or not re.fullmatch(r"[0-9a-f]{32}", identifier):
                 raise ManagerError("invalid_request")
-            if operation == "compose-window" and self.inline_delivery.locked():
+            if operation == "compose-window" and (self.inline_delivery.locked() or self.agent_windows.delivery_busy(identifier)):
                 raise ManagerError("chat_busy", status=409)
             quote = ""
             if operation == "compose-window" and "quoteId" in payload:
@@ -1014,6 +1023,8 @@ class Manager:
         message = {"id": identifier, "hwnd": row["hwnd"], "anchor": anchor, "alias": row.get("alias", ""),
                    "title": row.get("title") or Path(row["file"]).name, "english": payload.get("language") == "en",
                    "emoji": row.get("emoji", "")}
+        if wt_delivery.background_agent(row):
+            message["deliveryToken"] = self.chat_token(row)
         bounds = payload.get("rowBounds")
         if (isinstance(bounds, list) and len(bounds) == 4
                 and all(type(n) is int and -100_000 <= n <= 100_000 for n in bounds)
@@ -1062,6 +1073,32 @@ class Manager:
             except OSError as exc:
                 raise ManagerError("agent_window_operation_failed", str(exc)) from exc
 
+    def send_composer_draft(self, process, update):
+        """A send survives opening a different editor. Never trust a client supplied HWND."""
+        identifier = update["id"]
+        result = {"notification": "delivery", "id": identifier, "job": update["job"], "status": "failed"}
+        try:
+            row = self.agent_windows.record(identifier)
+            if not row or not wt_delivery.background_agent(row):
+                return
+            text = self.history.draft(identifier)[0]
+            if self.history.revision(text) != update.get("revision"):
+                return
+            result["status"] = self.send_inline(identifier, {"token": update.get("token"), "text": text})["status"]
+        except ManagerError as error:
+            if error.code == "chat_uncertain":
+                result["status"] = "uncertain"
+        except Exception:
+            result["status"] = "uncertain"
+        finally:
+            with LOCK:
+                if self.window_composer is process and process.poll() is None:
+                    try:
+                        process.stdin.write(encode_json(result).replace(b"\n", b" ") + b"\n")
+                        process.stdin.flush()
+                    except (OSError, ValueError):
+                        pass
+
     def watch_composer_drafts(self, process):
         try:
             with process.stdout:
@@ -1071,6 +1108,10 @@ class Manager:
                     except (ValueError, UnicodeError):
                         continue
                     if not isinstance(update, dict) or not isinstance(update.get("id"), str):
+                        continue
+                    if update.get("send") is True and isinstance(update.get("job"), str):
+                        threading.Thread(target=self.send_composer_draft, args=(process, update),
+                                         name="wt-background-submit", daemon=True).start()
                         continue
                     if update.get("history") is True:
                         if all(type(update.get(k)) is int for k in ("hwnd", "message", "started")):
@@ -2984,7 +3025,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(200, (ROOT / "static/fonts/noto-emoji-18.ttf").read_bytes(),
                                  "font/ttf", "public, max-age=86400")
             if path == "/api/session":
-                return self.send(200, {"token": self.server.token, "managed": self.server.managed})
+                return self.send(200, {"token": self.server.token, "managed": self.server.managed,
+                                       "version": PRODUCT_VERSION})
             if path == "/api/agent-windows":
                 supplied = parse_qs(url.query).get("token", [""])[0]
                 if not secrets.compare_digest(supplied.encode("utf-8"), self.server.token.encode("ascii")):
@@ -3273,7 +3315,7 @@ def main():
     server.diagnostics = manager.diagnostics = Diagnostics(manager.root, server.server_port)
     manager.reply_sync.diagnostics = server.diagnostics
     manager.agent_windows.history_observer = manager.reply_sync.schedule
-    if any(not row.get("closed") and (row.get("work") or {}).get("message")
+    if any(not row.get("closed") and any((row.get("work") or {}).get(k) for k in ("message", "quiet"))
            for row in manager.agent_windows.managed.values()):
         manager.reply_sync.schedule()
     server.token = secrets.token_urlsafe(32)

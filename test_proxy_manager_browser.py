@@ -82,6 +82,27 @@ class CDP:
         self.wait(f"!document.querySelector({json.dumps(selector)}).matches(':open')")
 
 
+def verify_project_links(page, version):
+    profile = "https://github.com/yuebai9527"
+    repo = profile + "/agent-environment-manager"
+    links = page.evaluate("""Array.from(document.querySelectorAll('.sidebar-bottom a'), a => ({
+      id: a.id, text: a.textContent, href: a.href, visible: !!a.offsetWidth,
+      safe: a.protocol === 'mailto:' ? !a.target :
+        a.target === '_blank' && a.relList.contains('noopener') && a.relList.contains('noreferrer'),
+      hint: a.dataset.tooltip
+    }))""")
+    assert all(a["visible"] and a["safe"] and a["hint"] for a in links)
+    by_id = {a["id"]: a for a in links}
+    assert by_id["project-version"]["text"] == version
+    assert by_id["project-version"]["href"] == repo + "/releases/tag/" + version
+    assert by_id["project-author"]["text"] == "@yuebai9527"
+    assert by_id["project-author"]["href"] == profile
+    assert by_id["project-contact"]["href"] == repo + "/issues"
+    assert by_id["project-contact"]["text"] in ("联系作者", "Contact")
+    assert by_id["project-email"]["text"] == "yuebai9527@gmail.com"
+    assert by_id["project-email"]["href"] == "mailto:" + by_id["project-email"]["text"]
+
+
 def verify_taskbar_status(page):
     assert page.evaluate("""(() => {
       const link = document.querySelector('link[rel="icon"]');
@@ -263,6 +284,7 @@ def main():
         page.call("Page.reload", {"ignoreCache": True})
         page.wait("document.querySelector('#node-count')?.textContent === '3' && !document.querySelector('#loading').open")
         assert page.evaluate("document.querySelectorAll('.node-group').length") == 3
+        verify_project_links(page, app.get("/api/session")["version"])
         verify_taskbar_status(page)
         verify_message_history(page, root)
         assert page.evaluate("[...document.querySelectorAll('.node-number')].map(number => number.textContent).join(',') === '03,02,01'")
@@ -847,11 +869,14 @@ def main():
         assert len(list((root / "startWtByProxyBat").glob("*-Gemini*.bat"))) == 1
         assert not (root / "agent-homes.json").exists()
         assert page.evaluate("""(() => {
-          const files = [...document.querySelectorAll('.node-group:first-of-type .launcher-files li')];
+          const files = [...document.querySelectorAll('.node-group:first-of-type .script-pair')];
           const agents = ['codex', 'codex', 'claude-code', 'gemini'];
           return files.length === agents.length && files.every((file, index) => {
             const badge = file.querySelector('.script-icon .environment-logo');
-            return badge?.src.endsWith(`/${agents[index]}.png`) && getComputedStyle(badge).position === 'absolute';
+            const path = scriptWindowKey(file.querySelector('.script-link').dataset.id);
+            const owner = state.agentEnvironments.find(env => env.scripts.some(s => scriptWindowKey(s.file) === path));
+            return owner && file.querySelector('[data-action=env-open]')?.dataset.id === owner.id &&
+              badge?.src.endsWith(`/${agents[index]}.png`) && getComputedStyle(badge).position === 'absolute';
           });
         })()""")
         page.click('[data-action="edit-socks"]')
@@ -1097,8 +1122,9 @@ def main():
         page.click('[data-tab="nodes"]')
         assert page.evaluate("""(() => {
           const group = document.querySelector('.node-group');
-          const path = group.querySelector('.entry-environments .environment-path');
-          return group.querySelector('.entry-environments').textContent.includes('Browser Team') &&
+          const team = [...group.querySelectorAll('.entry-environments')].find(cell => cell.textContent.includes('Browser Team'));
+          const path = team?.querySelector('.environment-path');
+          return !!team &&
             path?.dataset.tooltip === path.textContent && getComputedStyle(path).whiteSpace === 'nowrap' &&
             getComputedStyle(path).textOverflow === 'ellipsis' &&
             !group.querySelector('.node-identity').textContent.includes('Browser Team');
@@ -1246,6 +1272,7 @@ def main():
 
         page.evaluate("document.querySelector('#language').value='en';document.querySelector('#language').dispatchEvent(new Event('change'))")
         page.wait("document.title === 'Agent Environment Manager' && !document.querySelector('#loading').open")
+        verify_project_links(page, app.get("/api/session")["version"])
         print("PASS English localization")
         page.evaluate("document.querySelector('#language').value='zh';document.querySelector('#language').dispatchEvent(new Event('change'))")
         page.wait("document.title === 'Agent\u73af\u5883\u7ba1\u7406\u5668' && !document.querySelector('#loading').open")
@@ -1426,7 +1453,7 @@ def main():
         })()""")
         assert page.evaluate("""(() => {
           const current = document.activeElement;
-          const next = [...current.closest('.entry-files').querySelectorAll('.script-link')].find(link => link !== current);
+          const next = [...current.closest('.node-group').querySelectorAll('.entry-files .script-link')].find(link => link !== current);
           const hover = link => link.dispatchEvent(new PointerEvent('pointerover', {bubbles:true, pointerType:'mouse'}));
           if (!next) return false;
           hover(next);

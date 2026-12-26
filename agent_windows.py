@@ -23,6 +23,7 @@ def window_marker(identifier):
 
 COMPOSER_TARGET_PROPERTY = "ProxyDesk-Composer-Target"
 COMPOSER_SELECTED_PROPERTY = "ProxyDesk-Composer-Selected"
+REPLY_GRACE_MS = 30_000
 SPINNER_FRAME = re.compile(r"(?<![\u2800-\u28ff])[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏](?![\u2800-\u28ff])")
 
 
@@ -48,9 +49,9 @@ def window_work(row, title, reply_at, now):
     if not title and not phase:
         return work
     previous = row.get("title", "")
-    title = title or previous
-    busy = bool(SPINNER_FRAME.search(title))
-    waiting = bool(APPROVAL_TITLE.search(title))
+    current = title or previous
+    busy = bool(SPINNER_FRAME.search(current))
+    waiting = bool(APPROVAL_TITLE.search(current))
     if phase in (None, "done"):
         if waiting and ("work" not in row or not APPROVAL_TITLE.search(previous)):
             return {"state": "attention", "at": now}
@@ -63,15 +64,26 @@ def window_work(row, title, reply_at, now):
         if phase == "unknown":
             if SPINNER_FRAME.search(previous):
                 return work
+            if work.get("message"):
+                return dict(work, state="working", quiet=0)
             return {"state": "working", "at": now}
         return dict(work, state="working", quiet=0)
+    quiet = work.get("quiet")
+    codex_title = not work.get("message") and row.get("profile") and row["profile"][0] == "codex"
+    if codex_title and quiet and now - quiet > 8000 and title:
+        # A title animation alone is temporary activity. A fresh quiet title
+        # also clears persisted warnings from this case after a restart.
+        if not session_id(row.get("replySession")) and not resume_id("codex", row.get("arguments", "")):
+            return {}
     if phase == "working":
         if SPINNER_FRAME.search(previous):
             return dict(work, quiet=now)
-        # Don't turn a missing spinner, timeout or interruption into a green success.
-        if ((work.get("quiet") and now - work["quiet"] > 8000) or
-                (not work.get("matched") and now - work["at"] > 180_000) or
-                now - work["at"] > 1_800_000):
+        # A long turn can end with the transcript still being flushed. Measure
+        # that delay from the spinner stopping, not from the original send.
+        grace = REPLY_GRACE_MS if work.get("matched") or codex_title else 8000
+        if quiet and now - quiet > grace:
+            return dict(work, state="unknown")
+        if not quiet and not work.get("matched") and now - work["at"] > 180_000:
             return dict(work, state="unknown")
     return work
 
@@ -174,6 +186,26 @@ def parse_launch_arguments(value):
         return [words[index] for index in range(1, count.value)]
     finally:
         free(ctypes.cast(words, wintypes.HLOCAL))
+
+
+def session_id(value):
+    return value.lower() if isinstance(value, str) and SESSION_UUID.fullmatch(value) else ""
+
+
+def resume_id(agent, arguments):
+    try:
+        args = parse_launch_arguments(arguments)
+    except (ValueError, OSError):
+        return ""
+    flags = ("resume",) if agent == "codex" else ("resume", "--resume", "-r")
+    for i, arg in enumerate(args):
+        if arg == "--":
+            break
+        if arg in flags and i + 1 < len(args):
+            return session_id(args[i + 1])
+        if arg.startswith("--resume=") and agent != "codex":
+            return session_id(arg.partition("=")[2])
+    return ""
 
 
 def migrate_launch_arguments(row):
@@ -396,6 +428,7 @@ class AgentWindows:
         self.pending = {}
         self.managed = {}
         self.drafts = set()
+        self.delivering = set()
         self.message_counts = {}
         self.reply_observer = None
         self.history_observer = None
@@ -662,6 +695,22 @@ class AgentWindows:
                 self.drafts.discard(identifier)
             self.publish([dict(row, draft=present) if row["id"] == identifier else row for row in self.snapshot])
 
+    def delivery_busy(self, identifier):
+        with self.condition:
+            return identifier in self.delivering
+
+    def set_delivery(self, identifier, active):
+        """Reserve a single WT across the native and web composers."""
+        with self.condition:
+            if active:
+                if identifier in self.delivering:
+                    return False
+                self.delivering.add(identifier)
+            else:
+                self.delivering.discard(identifier)
+            self.publish([dict(row, delivering=active) if row["id"] == identifier else row for row in self.snapshot])
+            return True
+
     def clear_drafts(self):
         self.restore_drafts(set())
 
@@ -776,7 +825,8 @@ class AgentWindows:
     @staticmethod
     def work_fields(row):
         work = {} if row.get("closed") else row.get("work") or {}
-        return {"workState": work.get("state", ""), "workAt": work.get("at", 0)}
+        return {"workState": work.get("state", ""), "workAt": work.get("at", 0),
+                "workMatched": work.get("state") == "working" and bool(work.get("matched"))}
 
     def set_work(self, row, work):
         # Caller holds condition. Do not send message IDs, prompts or session IDs to the browser.
@@ -816,6 +866,8 @@ class AgentWindows:
                 return
             if phase == "done":
                 self.set_work(row, {"state": "done", "at": time.time_ns() // 1_000_000})
+            elif phase == "cancelled":
+                self.set_work(row, {})
             elif phase == "aborted":
                 self.set_work(row, dict(work, state="unknown", matched=True))
             elif phase == "waiting" and not work.get("matched"):
@@ -827,7 +879,7 @@ class AgentWindows:
             if (not row or row.get("closed") or any(row.get(k) != original.get(k)
                     for k in ("work", "stateToken", "profile", "replySession", "arguments"))):
                 return
-            self.set_work(row, {"state": state, "at": time.time_ns() // 1_000_000})
+            self.set_work(row, {} if state == "idle" else {"state": state, "at": time.time_ns() // 1_000_000})
 
     def acknowledge_work(self, identifier, at):
         with self.condition:
@@ -933,7 +985,7 @@ class AgentWindows:
                             work = window_work(row, updates.get("title"), reply_at, wall_ms)
                             if work != (row.get("work") or {}):
                                 updates["work"] = work
-                                if work.get("quiet") and not work.get("message") and not row.get("work", {}).get("quiet"):
+                                if work.get("quiet") and not row.get("work", {}).get("quiet"):
                                     histories.append(identifier)
                     else:
                         updates.update(closed=True, hwnd=0, work={})
@@ -956,6 +1008,7 @@ class AgentWindows:
                     "iconImage": row.get("iconImage", ""),
                     "foreground": not closed and hwnd == foreground, "lastActive": identifier == self.last_active,
                     "composing": not closed and self.composing(hwnd),
+                    "delivering": identifier in self.delivering,
                     "agent": row["profile"][0] if row.get("profile") else "",
                     **self.work_fields(row),
                     "draft": identifier in self.drafts,
