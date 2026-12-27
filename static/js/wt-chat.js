@@ -165,7 +165,7 @@ function createWtChat({call, row, nameOf, logoSlot, preview, sent, redraw, pinBo
   }
   function bind(id) {
     const target = row(id);
-    const key = target ? [id, target.closed, target.composing, target.started].join("/") : "";
+    const key = target ? [id, target.closed, target.composing, target.started, target.runtime].join("/") : "";
     if (active && active.id === id && target) {
       $("#wt-target-name strong").textContent = target.alias || target.title;
       $("#wt-target-name").dataset.tooltip = nameOf(target);
@@ -328,14 +328,8 @@ function createWtChat({call, row, nameOf, logoSlot, preview, sent, redraw, pinBo
     if (d.dirty) openAction(t("wtReloadDraft"), t("wtDiscardDraft"), reload, true, "wtReloadDraft");
     else reload();
   };
-  button("restore").onclick = async () => {
-    const d = active;
-    button("restore").disabled = true;
-    try {
-      await request("agent-script", {operation:"restore-window", id:d.id});
-      toast(t("agentWindowRestoring"));
-    } catch (error) { notice(d, error); }
-    finally { button("restore").disabled = false; }
+  button("restore").onclick = () => {
+    if (active) terminalDesk.reopen(active.id);
   };
   return {bind, append, flushDraft, replies, translate};
 }

@@ -7,7 +7,23 @@ const wtHistory = (() => {
   const action = name => $('[data-history="' + name + '"]', panel);
   const view = name => $('[data-view="' + name + '"]', viewer);
   const call = (operation, props = {}, signal, binary) => request("window-messages", {operation, ...props}, signal, binary);
-  const row = id => scriptWindows.rows().find(entry => entry.id === id);
+  function historyRows() {
+    const windows = new Map(scriptWindows.rows().map(entry => [entry.id,entry]));
+    for (const entry of terminalDesk.historyRows()) windows.set(entry.id, entry);
+    // Early WT records only stored a launcher path. Recover the display
+    // logo from its mapping, without using filenames to bind transcripts.
+    for (const [id, entry] of windows) {
+      if (entry.agent || !entry.file) continue;
+      const key = scriptWindowKey(entry.file);
+      const mapped = state?.entries?.flatMap(e => Object.entries(e.agentScriptAgents || {}))
+        .find(([path]) => scriptWindowKey(path) === key)?.[1];
+      const agent = mapped || key.match(/-(codex|claude|gemini|antigravity)(?:[-.]|$)/i)?.[1]?.toLowerCase();
+      if (agent) windows.set(id, {...entry, agent});
+    }
+    return [...windows.values()];
+  }
+  const row = id => historyRows().find(entry => entry.id === id);
+  const chronological = (a,b) => (a?.created || 0) - (b?.created || 0) || (a?.id || 0) - (b?.id || 0);
   const visible = () => !panel.classList.contains("hidden");
   const nameOf = entry => [entry?.alias || entry?.label, entry?.title].filter(Boolean).join(" · ");
   let viewTab;
@@ -55,14 +71,14 @@ const wtHistory = (() => {
     redraw() { if (visible()) header(); }
   });
   function conversationRows() {
-    const all = new Map(scriptWindows.rows().map(r => [r.id,{...r}]));
+    const all = new Map(historyRows().map(r => [r.id,{...r}]));
     for (const item of conversations) {
       const entry = all.get(item.window) || {id:item.window, title:item.title, alias:item.label, closed:true};
       entry.preview = item;
       entry.agent ||= item.agent;
       all.set(entry.id, entry);
     }
-    return [...all.values()].sort((a,b) => (b.preview?.id || 0) - (a.preview?.id || 0));
+    return [...all.values()].sort((a,b) => chronological(b.preview,a.preview));
   }
   function statusTag(entry) {
     return '<span class="wt-presence' + (entry.closed ? ' offline' : '') + '">' +
@@ -89,7 +105,7 @@ const wtHistory = (() => {
         escapeHtml(line) + '</small>' + (hasWindowReply(entry) ? '<b class="wt-unread">' +
           Math.min(99,item?.unread || 1) + '</b>' : '') + '</button>';
     }).join("") || '<p class="wt-empty">' + t("wtNoMatches") + '</p>';
-    if (chatList._markup === markup) return;
+    if (chatList._markup === markup) return refreshLogos();
     const focus = document.activeElement?.dataset.thread;
     chatList._markup = markup;
     chatList.innerHTML = markup;
@@ -138,17 +154,22 @@ const wtHistory = (() => {
     const top = $("#wt-chat-header"), popup = $("#wt-popup-state");
     const name = nameOf(entry) || t("wtThreads");
     const markup = threaded && scope ? logoSlot(scope) + '<strong' + tooltipAttributes(name) + '>' +
-      escapeHtml(name) + '</strong>' + info : "";
+      escapeHtml(name) + '</strong>' + info + (entry.runtime ?
+        '<button type="button" class="wt-visit-terminal">' + icon("terminal") + escapeHtml(t("termResume")) + '</button>' : "") : "";
     if (top._markup !== markup) { top._markup = markup; top.innerHTML = markup; }
     if (popup._markup !== info) { popup._markup = info; popup.innerHTML = info; }
-    chat.bind(analysis() ? "" : scope);
+    chat.bind(analysis() || (entry.runtime && !state.taskProtection) ? "" : scope);
     chat.replies(entries);
   }
   // Only an explicit visit dismisses the persistent completion indicator.
   // Restoring a tab or leaving a chat open should not hide a new reply.
+  $("#wt-chat-header").addEventListener("click", event => {
+    if (event.target.closest(".wt-visit-terminal")) terminalDesk.visit(row(scope)?.runtime);
+  });
   function visitReply(id) {
     const r = row(id);
     if (!r || !hasWindowReply(r)) return;
+    if (r.runtime) return terminalDesk.acknowledge(r.runtime);
     call("read", {window:r.id, at:r.replyAt, workAt:r.workAt}).catch(error => toast(errorText(error), true));
   }
   function acknowledge() {
@@ -171,7 +192,7 @@ const wtHistory = (() => {
     const id = event.target.closest("[data-thread]")?.dataset.thread;
     if (id && id !== scope) chooseThread(id);
     if (id) visitReply(id);
-    if (id && !row(id)?.closed) $("#wt-text").focus({preventScroll:true});
+    if (id && !row(id)?.closed && (!row(id)?.runtime || state.taskProtection)) $("#wt-text").focus({preventScroll:true});
   });
   chatList.addEventListener("keydown", event => {
     if (!["ArrowUp","ArrowDown"].includes(event.key)) return;
@@ -197,7 +218,7 @@ const wtHistory = (() => {
   const renderedLogos = new WeakMap();
   function refreshLogos() {
     if (!visible()) return;
-    const windows = new Map(scriptWindows.rows().map(entry => [entry.id, entry]));
+    const windows = new Map(historyRows().map(entry => [entry.id, entry]));
     const terminal = state.scriptAppIcons?.terminal;
     function paint(slot, id) {
       const entry = windows.get(id);
@@ -401,12 +422,13 @@ const wtHistory = (() => {
   }
   function sync() {
     if (!state?.windowMessages) return;
-    const changed = scriptWindows.rows().filter(r => analysis() || r.id === scope).map(r =>
+    const windows = historyRows();
+    const changed = windows.filter(r => analysis() || r.id === scope).map(r =>
       [r.id, r.messageCount || 0, r.historyVersion || 0, r.closed, r.alias].join("/")).join("|");
     if (visible()) {
       if (threaded) {
         drawConversations();
-        const signature = scriptWindows.rows().map(r => [r.id,r.messageCount,r.historyVersion,r.replyAt].join("/")).join("|");
+        const signature = windows.map(r => [r.id,r.messageCount,r.historyVersion,r.replyAt].join("/")).join("|");
         if (signature !== conversationStamp) { conversationStamp = signature; fetchConversations(); }
       }
       header();
@@ -493,7 +515,7 @@ const wtHistory = (() => {
       agentLogo(reply.agent) + '<b>' + escapeHtml(name) + '</b>' +
       (count > 1 ? '<span class="wt-shared">' + t("wtShared", {count}) + '</span>' : "") +
       '<time>' + escapeHtml(time) + '</time><div class="wt-message-actions">' +
-      control("copy", "copy", "wtCopyReply") + (owner && !owner.closed ? control("quote", "quote", "wtQuoteReply") : "") +
+      control("copy", "copy", "wtCopyReply") + (owner && !owner.closed && (!owner.runtime || state.taskProtection) ? control("quote", "quote", "wtQuoteReply") : "") +
       control("forward", "forward", "wtForwardReply") + '</div></div>' +
       '<div class="wt-markdown">' + markdown(body) + '</div>' +
       (reply.images.length ? '<div class="wt-pictures">' + reply.images.map(tile).join("") + '</div>' : "") + '</section>';
@@ -512,7 +534,7 @@ const wtHistory = (() => {
       '</span><div class="wt-message-actions">' +
       control("favorite", "star", item.favorite ? "wtUnstar" : "wtStar", ' aria-pressed="' + !!item.favorite + '"') +
       control("copy", "copy", "wtCopy") +
-      (owner && !owner.closed ? control("quote", "quote", "wtQuote") : "") +
+      (owner && !owner.closed && (!owner.runtime || state.taskProtection) ? control("quote", "quote", "wtQuote") : "") +
       control("forward", "forward", "wtForward") + control("delete", "trash", "wtDelete") +
       '</div></div>' + (body ? '<div class="wt-body" dir="auto">' + escapeHtml(body) + '</div>' : "") +
       (item.images.length ? '<div class="wt-pictures">' + item.images.map(tile).join("") + '</div>' : "") + '</article>';
@@ -794,7 +816,7 @@ const wtHistory = (() => {
     if (!row) return null;
     const id = Number(row.dataset.messageId), reply = row.classList.contains("is-reply");
     const key = reply ? entries.find(m => m.id === id)?.reply?.turn : id;
-    return {id, reply, offset:row.getBoundingClientRect().top - top,
+    return {id, created:entries.find(m => m.id === id)?.created, reply, offset:row.getBoundingClientRect().top - top,
       expanded:expanded.has(key) ? key : undefined, fromBottom:list.scrollHeight-list.scrollTop};
   }
   function restorePosition(position) {
@@ -806,8 +828,8 @@ const wtHistory = (() => {
   function countNew(previous, batch) {
     const seen = new Set(previous.filter(m => m.reply).map(m => m.reply.turn));
     for (const item of batch) {
-      if (item.id > previous[0].id) unread.add(item.id);
-      if (item.reply && !seen.has(item.reply.turn) && item.id >= previous.at(-1).id)
+      if (chronological(item,previous[0]) > 0) unread.add(item.id);
+      if (item.reply && !seen.has(item.reply.turn) && chronological(item,previous.at(-1)) >= 0)
         unread.add(item.reply.turn);
     }
   }
@@ -854,7 +876,7 @@ const wtHistory = (() => {
     if (older && (loading || !more)) return;
     if (!older) pending?.abort();
     const loadRequest = older ? pending : (pending = new AbortController());
-    const before = older ? entries.at(-1).id : located ? located + 1 : 0;
+    const before = older ? entries.at(-1).id : located || 0;
     const previous = keepScroll && !older ? entries : [];
     if (!older) searchTerms = patterns();
     loading = true;
@@ -869,12 +891,14 @@ const wtHistory = (() => {
     }
     try {
       const criteria = {window:scope, query:query.value.trim(), mode:mode.value, agent:agent.value, since:since()};
-      const result = await call("search", {...criteria, before, summary:analysis() && !older, sync:syncRequested}, loadRequest.signal);
+      const result = await call("search", {...criteria, before, inclusive:!!located && !older, summary:analysis() && !older, sync:syncRequested}, loadRequest.signal);
       if (loadRequest !== pending || loadRequest.signal.aborted) return;
       syncRequested = false;
       // Catch up across a burst, or fetch just enough for a saved reading position.
-      const target = Math.min(previous[0]?.id || Infinity, resume?.position?.id || Infinity, resume?.selected || Infinity);
-      while (!older && !gallery() && result.more && result.items.at(-1)?.id > target) {
+      const target = previous[0] || resume?.position;
+      const needsEarlier = last => target?.created ? chronological(last,target) > 0 :
+        last?.id > (target?.id || resume?.selected || Infinity);
+      while (!older && !gallery() && result.more && needsEarlier(result.items.at(-1))) {
         const batch = await call("search", {...criteria, before:result.items.at(-1).id}, loadRequest.signal);
         if (loadRequest !== pending || loadRequest.signal.aborted) return;
         result.items.push(...batch.items);
@@ -900,9 +924,9 @@ const wtHistory = (() => {
         if (follow && !resume) selected = 0;
         else if (!resume) countNew(previous, result.items);
       }
-      const last = result.items.at(-1)?.id;
-      const retained = result.more && previous.length && last <= previous[0].id ?
-        previous.filter(item => item.id < last) : [];
+      const last = result.items.at(-1);
+      const retained = result.more && last && previous.length && chronological(last,previous[0]) <= 0 ?
+        previous.filter(item => chronological(item,last) < 0) : [];
       if (older) entries.push(...result.items);
       else entries = result.items.concat(retained);
       if (!retained.length) more = result.more;
@@ -1033,14 +1057,14 @@ const wtHistory = (() => {
   });
   function destPicker(item, button) {
     $(".wt-targets", content)?.remove();
-    const targets = scriptWindows.rows().filter(target => !target.closed && target.id !== item.window);
+    const targets = historyRows().filter(target => !target.closed && target.id !== item.window && (!target.runtime || state.taskProtection));
     if (!targets.length) { note.textContent = t("wtNoTargets"); return; }
     const container = document.createElement("div");
     container.className = "wt-targets";
     container.innerHTML = '<strong>' + escapeHtml(t("wtPick")) + '</strong>' + control("cancel", "close", "cancel") +
       targets.map(target => '<button type="button" class="wt-target" data-msg="target" data-target="' +
         escapeHtml(target.id) + '">' + logoSlot(target.id) + '<span>' +
-        escapeHtml([nameOf(target), target.agentCwd || target.cwd || target.file].filter(Boolean).join(" · ")) +
+        escapeHtml([nameOf(target), target.agentCwd || target.cwd || target.agent].filter(Boolean).join(" · ")) +
         '</span></button>').join("");
     button.closest(".wt-reply,article").append(container);
     refreshLogos();
@@ -1136,7 +1160,7 @@ const wtHistory = (() => {
       if (op === "cancel") button.closest(".wt-targets").remove();
       if (op === "quote" || op === "target") {
         const target = row(button.dataset.target || item.window);
-        if (!target || target.closed) { note.textContent = t("error.agent_window_closed"); return; }
+        if (!target || target.closed || (target.runtime && !state.taskProtection)) { note.textContent = t("error.agent_window_closed"); return; }
         button.disabled = true;
         const origin = scope;
         try {

@@ -29,6 +29,7 @@ SPINNER_FRAME = re.compile(r"(?<![\u2800-\u28ff])[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏
 
 # Only explicit window status phrases count. A slow operation is not an approval request.
 APPROVAL_TITLE = re.compile(
+    r"^\s*(?:\[\s*[!.]\s*\]\s*)?action required(?=\s*(?:$|[|·:：—–]| - ))|"
     r"(?:^|[|·:：—–]| - )\s*(?:[⚠⏸✋]\ufe0f?\s*)?"
     r"(?:waiting for (?:your )?(?:approval|confirmation|permission)|"
     r"(?:approval|permission|confirmation) (?:required|needed)|"
@@ -90,6 +91,8 @@ def window_work(row, title, reply_at, now):
 
 def stable_window_title(title):
     # Keep the busy indicator, but let the browser animate its ten frames.
+    if APPROVAL_TITLE.search(title):
+        title = re.sub(r"^\[\s*\.\s*\](?=\s*action required\b)", "[ ! ]", title, flags=re.I)
     return SPINNER_FRAME.sub("⠋", title)
 
 
@@ -432,6 +435,7 @@ class AgentWindows:
         self.message_counts = {}
         self.reply_observer = None
         self.history_observer = None
+        self.terminal_observer = None
         self.history_versions = {}
         self.raw_foreground = None
         self.raw_foreground_since = 0.0
@@ -510,19 +514,24 @@ class AgentWindows:
                 self.thread = threading.Thread(target=self.watch, daemon=True, name="agent-windows")
                 self.thread.start()
 
-    def launch(self, file, identifier, profile=None, restoring=False, state_token=None):
+    def launch(self, file, identifier, profile=None, restoring=False, state_token=None, cwd="", identity=None):
         with self.condition:
             previous = self.managed.get(identifier)
-            if identifier in self.pending or (restoring and not (previous and previous.get("closed"))):
+            if identifier in self.pending or (restoring and not (previous and previous.get("closed")
+                                                                  and not previous.get("embeddedId"))):
                 return False
             handle = self.desktop.new_event(None, True, False, "Local\\" + window_marker(identifier))
             if not handle:
                 raise ctypes.WinError(ctypes.get_last_error())
             row = {"id": identifier, "file": file, "started": time.time_ns() // 1_000_000,
                    "profile": profile, "stateToken": state_token or identifier, "arguments": ""}
+            if cwd:
+                row["cwd"] = cwd
+            if identity and not restoring:
+                row.update({k:identity[k] for k in ("alias", "emoji", "iconImage") if identity.get(k)})
             if restoring:
                 row.update(alias=previous.get("alias", ""), started=previous["started"])
-                for key in ("title", "cwd", "arguments", "argumentCwd", "emoji", "iconImage", "replyAt", "replySeenAt"):
+                for key in ("title", "cwd", "arguments", "argumentCwd", "emoji", "iconImage", "replyAt", "replySeenAt", "legacyBrowser"):
                     if key in previous:
                         row[key] = previous[key]
             self.pending[identifier] = (row, time.monotonic() + 15, handle)
@@ -561,7 +570,81 @@ class AgentWindows:
     def archived(self, identifier):
         with self.condition:
             row = self.managed.get(identifier)
-            return row.copy() if row and row.get("closed") and identifier not in self.pending else None
+            return row.copy() if row and row.get("closed") and not row.get("embeddedId") and identifier not in self.pending else None
+
+    def attach_terminal(self, session, identifier, profile):
+        # Record identity survives switching hosts. A PTY process and its
+        # checkpoint have their own temporary ID, never a native window handle.
+        with self.condition:
+            previous = self.managed.get(identifier)
+            if identifier in self.pending or (previous and not previous.get("closed")):
+                raise ValueError("Window already active")
+            row = dict(previous or {}, id=identifier, file=session["file"], hwnd=0, closed=True,
+                       embeddedId=session["id"], profile=profile)
+            row.setdefault("arguments", "")
+            row.setdefault("started", session["started"])
+            row.setdefault("title", session["title"])
+            if not previous:
+                row.update({k:session[k] for k in ("alias", "emoji", "iconImage") if session.get(k)})
+                if session.get("startAgent"):
+                    row.update(startAgent=True, arguments=session.get("arguments", ""))
+                    if row["arguments"]:
+                        row["argumentCwd"] = session.get("cwd", "")
+            if session.get("cwd"):
+                row["cwd"] = session["cwd"]
+            self.save_registry((self.managed | {identifier:row}).values())
+            self.managed[identifier] = row
+            self.publish([item for item in self.snapshot if item["id"] != identifier])
+            self.terminal_fields(session, row)
+
+    def terminal_fields(self, session, row):
+        cwd = session.get("cwd") or row.get("cwd", "")
+        if "embeddedStarted" not in row and type(session.get("started")) is int and session["started"] > 0:
+            row["embeddedStarted"] = session["started"]
+            profile = row.get("profile")
+            row["embeddedSession"] = resume_id(profile[0], row.get("arguments", "")) if profile else ""
+            self.needs_write = True
+            if self.history_observer:
+                self.history_observer(row["id"])
+        # A live PTY can still report the launcher it used before migration.
+        session.update(recordId=row["id"], file=row["file"], cwd=cwd, arguments=row.get("arguments", ""),
+                       messageCount=self.message_counts.get(row["id"], 0),
+                       historyVersion=self.history_versions.get(row["id"], 0),
+                       canEditArguments=bool(row.get("profile") and row["profile"][0] in WINDOW_ARGUMENT_AGENTS),
+                       agentCwd=self.agent_directory(row["id"], dict(row, cwd=cwd), time.monotonic()))
+
+    def attached_terminals(self):
+        with self.condition:
+            return {row["embeddedId"] for row in self.managed.values() if row.get("embeddedId")}
+
+    def sync_terminals(self, sessions, *, closing=None, reconcile=()):
+        with self.condition:
+            live = {s["id"]:s for s in sessions}
+            dirty = False
+            for row in self.managed.values():
+                runtime = row.get("embeddedId")
+                if not runtime:
+                    continue
+                session = live.get(runtime)
+                if session:
+                    cwd = session.get("cwd")
+                    if cwd and row.get("cwd") != cwd:
+                        row["cwd"] = cwd
+                        dirty = True
+                    self.terminal_fields(session, row)
+                # Only release IDs that were already attached before the poll.
+                if runtime == closing or (runtime in reconcile and not session) or (session and session.get("exit") == 0):
+                    if self.terminal_observer:
+                        self.terminal_observer(row.copy())
+                    row.pop("embeddedStarted", None)
+                    row.pop("embeddedSession", None)
+                    row.pop("embeddedId", None)
+                    if session and session.get("title"):
+                        row["title"] = session["title"]
+                    dirty = True
+            if dirty:
+                self.needs_write = True
+                self.wake()
 
     def record(self, identifier):
         with self.condition:
@@ -570,6 +653,9 @@ class AgentWindows:
 
     def displayed_directory(self, identifier):
         with self.condition:
+            record = self.managed.get(identifier)
+            if record and record.get("embeddedId"):
+                return self.agent_directory(identifier, record, time.monotonic()) or record.get("cwd")
             for row in self.snapshot:
                 if row["id"] == identifier:
                     return row.get("agentCwd") or row.get("cwd")
@@ -593,7 +679,7 @@ class AgentWindows:
     def forget(self, identifier):
         with self.condition:
             row = self.managed.get(identifier)
-            if not row or identifier in self.pending:
+            if not row or row.get("embeddedId") or identifier in self.pending:
                 return False
             self.save_registry([item for key, item in self.managed.items() if key != identifier])
             del self.managed[identifier]
@@ -962,6 +1048,8 @@ class AgentWindows:
             self.remember_foreground(foreground)
             current = []
             for identifier, row in list(self.managed.items()):
+                if row.get("embeddedId"):
+                    continue
                 hwnd = row["hwnd"]
                 if not row.get("closed"):
                     token = row.get("stateToken", identifier)

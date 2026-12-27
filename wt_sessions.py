@@ -391,6 +391,76 @@ class SessionReader:
             del self.answers[turn]
 
 
+class TerminalReader(SessionReader):
+    """Incremental public conversation events only. Never interpret PTY bytes as messages."""
+    def __init__(self, agent, sid, path):
+        super().__init__(agent, sid, path)
+        self.prompts = []
+        self.sources = Counter()
+        self.turn_key = None
+
+    def key(self, turn):
+        return sha256(f"{self.agent}/{self.sid}/{turn}".encode()).hexdigest()
+
+    def prompt(self, text, when, wanted, *, source="public"):
+        if not self.turn or not isinstance(text, str) or not text.strip() or when < self.since:
+            return
+        if self.turn_key != self.turn:
+            self.sources.clear()
+            self.turn_key = self.turn
+        # Both Codex event formats can describe the same user action.
+        # Keep intentional repeated submissions within the same turn.
+        digest = fingerprint(text)
+        self.sources[source, digest] += 1
+        number = self.sources[source, digest]
+        if any(n >= number for (other, d), n in self.sources.items() if other != source and d == digest):
+            return
+        turn = self.key(self.turn)
+        event = sha256(f"{turn}/{digest.hex()}/{number}".encode()).hexdigest()
+        self.prompts.append((event, turn, text.strip(), when))
+
+    def answer(self, turn, text, when):
+        if turn and when >= self.since and isinstance(text, str) and text.strip() and len(text) <= MAX_ANSWER:
+            self.answers[self.key(turn)] = (text.strip(), when)
+
+    def codex(self, item, when, wanted):
+        data = item.get("payload")
+        if not isinstance(data, dict):
+            return
+        if item.get("type") == "session_meta":
+            super().codex(item, when, wanted)
+            return
+        if not self.verified or item.get("type") != "event_msg" or data.get("thread_id", self.sid) != self.sid:
+            return
+        kind = data.get("type")
+        turn = data.get("turn_id") or self.turn
+        if kind in ("task_started", "turn_started"):
+            self.turn, self.final = turn, ""
+        elif kind in ("turn_aborted", "thread_rolled_back"):
+            if not turn or turn == self.turn:
+                self.turn, self.final = None, ""
+        elif kind in ("task_complete", "turn_complete") and turn == self.turn:
+            self.answer(turn, data.get("last_agent_message") or self.final, when)
+            self.turn, self.final = None, ""
+        elif kind == "user_message":
+            self.turn = turn
+            self.prompt(data.get("message"), when, wanted, source=kind)
+        elif kind == "item_completed" and isinstance(data.get("item"), dict):
+            content = data["item"]
+            if content.get("type") == "UserMessage":
+                if self.turn != turn:
+                    self.turn, self.final = turn, ""
+                parts = content.get("content")
+                message = text_parts(parts)
+                if isinstance(parts, list):
+                    files = [p["path"] for p in parts if isinstance(p, dict) and p.get("type") == "local_image"
+                             and isinstance(p.get("path"), str)]
+                    message = "\n".join([*files, message])
+                self.prompt(message, when, wanted, source=kind)
+            elif content.get("type") == "AgentMessage" and content.get("phase") == "final_answer" and self.turn == turn:
+                self.final = text_parts(content.get("content"), "Text")
+
+
 def reply_images(text, directory, workspace):
     """Only local Markdown images inside the project or workbench screenshot folder."""
     roots = [(workspace / "data" / "screenshots").resolve()]
@@ -424,9 +494,19 @@ def reply_images(text, directory, workspace):
     return results
 
 
-def terminal_outcome(agent, home, sid, started):
+def terminal_outcome(agent, home, sid, started, *, latest=False):
     """Resolve title-only activity against the end of an identified transcript."""
     path = session_file(agent, home, sid)
+    if agent == "antigravity" and path and latest:
+        with readonly(path) as db:
+            if not db.execute("SELECT 1 FROM trajectory_meta WHERE cascade_id=?", (sid,)).fetchone():
+                return None
+            last = db.execute("SELECT step_type,status,step_format,step_payload FROM steps ORDER BY idx DESC LIMIT 1").fetchone()
+            if last and last[:3] == (15,3,0):
+                result = wire(wire(last[3])[20])
+                if 7 not in result and result.get(1) and result[1] == result.get(8):
+                    return "done"
+        return None
     if not path or path.suffix != ".jsonl":
         return None
     with path.open("rb") as stream:
@@ -498,6 +578,10 @@ class ReplySync:
         self.diagnostics = None
         self.hints = {}
         self.checked_quiet = {}
+        self.terminals = {}
+        self.finished = {}
+        self.pending_terminals = {}
+        self.next_native = None
 
     def schedule(self, identifier=None):
         with self.start_lock:
@@ -517,16 +601,27 @@ class ReplySync:
     def run(self):
         timeout = None
         while not self.closing:
-            self.wake.wait(timeout)
+            requested = self.wake.wait(timeout)
             if self.closing:
                 return
             self.running = True
             self.wake.clear()
             try:
-                timeout = self.sync_once()
+                # A PTY tick only checks append cursors. The native WT retry
+                # schedule stays independent, even with several idle PTYs.
+                if requested or (self.next_native is not None and time.monotonic() >= self.next_native):
+                    timeout = self.sync_once()
+                else:
+                    with self.tracker.condition:
+                        managed = {key:r.copy() for key,r in self.tracker.managed.items() if r.get("embeddedId")}
+                    timeout = self.sync_terminals(managed)
+                    if self.next_native is not None:
+                        remaining = max(0, self.next_native - time.monotonic())
+                        timeout = min(timeout, remaining) if timeout else remaining
             except Exception as exc:
                 self.report("history", exc)
-                timeout = None
+                timeout = 5
+                self.next_native = time.monotonic() + 5
             finally:
                 self.running = False
 
@@ -576,9 +671,86 @@ class ReplySync:
                 retry = True
         return 2 if retry else None
 
+    def finish_terminal(self, row):
+        # Called while the tracker lock is held. Defer all file I/O.
+        self.finished[row["embeddedId"]] = row
+        self.schedule()
+
+    def sync_terminals(self, managed):
+        with self.tracker.condition:
+            finished, self.finished = self.finished, {}
+        active = {row["embeddedId"]: row for row in managed.values() if row.get("embeddedId")}
+        sources = {}
+        for runtime, row in (active | finished).items():
+            profile, since = row.get("profile"), row.get("embeddedStarted")
+            if not profile or type(since) is not int or since <= 0:
+                continue
+            agent, home = profile[:2]
+            if agent not in ("codex", "claude", "gemini", "antigravity"):
+                continue
+            with self.tracker.condition:
+                at, actual = self.tracker.read_reply(dict(row, stateToken=runtime))
+            sid = session_id(row.get("embeddedSession"))
+            if actual and at >= since:
+                if sid and actual != sid:
+                    continue
+                sid = actual
+            if sid:
+                sources[runtime] = (agent, home, sid)
+        pending = {}
+        uses = Counter(sources.values())
+        for runtime, identity in sources.items():
+            if self.closing:
+                break
+            agent, home, sid = identity
+            row = finished.get(runtime) or active[runtime]
+            identifier = row["id"]
+            if uses[identity] != 1:
+                continue
+            try:
+                reader = self.terminals.get(runtime)
+                if not reader or reader.sid != sid or not reader.path.is_file():
+                    path = session_file(agent, home, sid)
+                    if not path:
+                        continue
+                    reader = self.terminals[runtime] = TerminalReader(agent, sid, path)
+                    reader.since = row["embeddedStarted"]
+                reader.read([], lambda: self.closing)
+                if reader.turn and runtime not in finished:
+                    pending[identifier] = reader.key(reader.turn)
+                if self.closing or not (reader.prompts or reader.answers):
+                    continue
+                current = self.tracker.record(identifier)
+                if not current or current.get("profile") != row.get("profile"):
+                    continue
+                added, links = self.history.import_terminal(row, agent, reader.prompts, reader.answers)
+                if links:
+                    pictures = {}
+                    for key, _, body, _ in links.values():
+                        if "![" in body and key not in pictures:
+                            pictures[key] = reply_images(body, row.get("cwd"), self.history.database.parent.parent)
+                    self.history.attach(identifier, links, pictures)
+                reader.prompts.clear()
+                reader.answers.clear()
+                if added:
+                    self.tracker.update_message_counts(self.history.counts())
+                if added or links:
+                    self.tracker.history_changed(identifier)
+            except Exception as exc:
+                self.terminals.pop(runtime, None)
+                self.report("terminal-" + agent, exc)
+        previous, self.pending_terminals = self.pending_terminals, pending
+        for identifier in previous.keys() - pending.keys():
+            self.tracker.history_changed(identifier)
+        for runtime in list(self.terminals):
+            if runtime not in active:
+                self.terminals.pop(runtime)
+        return 3 if active else None
+
     def sync_once(self):
         with self.tracker.condition:
             managed = {key: row.copy() for key, row in self.tracker.managed.items()}
+        terminal_retry = self.sync_terminals(managed)
         jobs = defaultdict(list)
         hints = {}
         owner = {}
@@ -651,7 +823,8 @@ class ReplySync:
         old, self.hints = self.hints, hints
         for identifier in {key for mid, (key, state) in hints.items() if old.get(mid) != (key, state)}:
             self.tracker.history_changed(identifier)
-        return retry
+        self.next_native = time.monotonic() + retry if retry else None
+        return min(terminal_retry, retry or terminal_retry) if terminal_retry else retry
 
     def save_matches(self, found, owner, managed):
         saved = set()

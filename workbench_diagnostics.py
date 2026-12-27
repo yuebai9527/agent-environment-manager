@@ -11,7 +11,7 @@ import time
 
 ROUTES = frozenset("""
     health session state node-display agent-windows stop-workbench parse open-folder
-    agent-script window-messages terminal-script-policy null-browser upstream apply
+    agent-script window-messages terminal terminal-script-policy null-browser upstream apply
     restore test generate-agent-script agent-environment node-credentials local-endpoint
     save-node save-note delete-node save-entry delete-entry
 """.split())
@@ -55,8 +55,8 @@ class Diagnostics:
         finally:
             self.active.pop(thread, None)
             elapsed = time.monotonic() - start
-            # Event-stream connections intentionally stay open.
-            if elapsed >= .5 and route != "agent-windows":
+            # Event streams and a three-second ConPTY long poll intentionally wait.
+            if route != "agent-windows" and elapsed >= (4 if route == "terminal" else .5):
                 self.log(f"slow request {method} {route} elapsed={elapsed * 1000:.0f}ms")
 
     def dump(self, reason):

@@ -19,5 +19,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - run: python -m unittest -v test_proxy_manager.py
+      - run: python -m unittest -v test_proxy_manager.py test_onboarding.py
       - run: node --check static/js/proxy-manager.js
+      - run: node --check static/js/onboarding.js
+      - run: node --check static/js/terminals.js

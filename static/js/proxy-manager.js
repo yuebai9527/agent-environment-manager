@@ -3,16 +3,13 @@
 const $ = (selector, root = document) => root.querySelector(selector);
 const $$ = (selector, root = document) => Array.from(root.querySelectorAll(selector));
 const escapeHtml = value => String(value ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
-const AUTHOR = "yuebai9527";
-const AUTHOR_EMAIL = "yuebai9527@gmail.com";
-const PROJECT_URL = `https://github.com/${AUTHOR}/agent-environment-manager`;
 let state = null;
 let messages = {};
 let language = localStorage.getItem("proxy-manager-language") || "zh";
-const TAB_HASHES = {nodes: "#nodes", agentEnvironments: "#agent-environments", wtHistory: "#message-history", backups: "#backups"};
-const tabFromLocation = () => Object.keys(TAB_HASHES).find(key => TAB_HASHES[key] === location.hash) || "nodes";
+const TAB_HASHES = {settings:"#settings",nodes: "#nodes", agentEnvironments: "#agent-environments", terminals: "#terminals", wtHistory: "#message-history", backups: "#backups"};
+const tabFromLocation = () => Object.keys(TAB_HASHES).find(key => TAB_HASHES[key] === location.hash) || "terminals";
 let tab = tabFromLocation();
-let token = "";
+let token = "", serviceInfo;
 let workbenchStopped = false;
 let nodeDisplay;
 let nodeMigration = "";
@@ -28,16 +25,28 @@ function workbenchConnection(key) {
   notice.classList.toggle("hidden", !key);
 }
 
+function showServiceInfo({version, startedAt}) {
+  const start = startedAt?.slice(0, 19).replace("T", " ");
+  for (const el of $$(".service-version")) el.textContent = version || "—";
+  for (const el of $$(".service-start")) {
+    const compact = !!el.closest(".sidebar");
+    el.textContent = start ? (compact ? start.slice(5) : start) : t("servicePending");
+    if (start) el.dateTime = startedAt;
+    else el.removeAttribute("datetime");
+    if (compact && start) el.dataset.tooltip = t("serviceHeading") + " · " + start;
+    else delete el.dataset.tooltip;
+  }
+}
+
 async function renewWorkbenchSession(signal) {
   const session = await request("session", undefined, signal);
   if (token && token !== session.token) sessionNeedsRefresh = true;
+  if (token !== session.token) {
+    serviceInfo = {version:session.version, startedAt:session.startedAt};
+    showServiceInfo(serviceInfo);
+  }
   token = session.token;
   $("#stop-workbench").classList.toggle("hidden", !session.managed);
-  const version = $("#project-version");
-  if (session.version && version.textContent !== session.version) {
-    version.textContent = session.version;
-    version.href = `${PROJECT_URL}/releases/tag/${encodeURIComponent(session.version)}`;
-  }
 }
 
 async function watchWorkbench() {
@@ -85,13 +94,11 @@ let busyCount = 0;
 let toastTimer;
 let actionHandler = null;
 let browserStatus = null;
-let environmentPreview = 0;
-let nodeAgentPreview = 0;
 let environmentPathPreview = 0;
 let upstreamDetection = 0;
 let activeUpstreamTest = "";
 let draftUpstreamTest = null;
-let terminalPolicy = null;
+let terminalPolicy = null, policyCheck = 0, policyUnavailable = false;
 const activeNodeTests = new Set();
 const TEST_AGE_FORMATS = {
   zh: new Intl.RelativeTimeFormat("zh-CN", {style: "short"}),
@@ -101,8 +108,8 @@ const NODE_TEST_STATUSES = ["passed", "failed", "incomplete", "stale", "untested
 const nodeFilters = {region: "", status: ""};
 let retestBatch = null;
 const ICONS = {
-  external: '<path d="M7 17 18 6M7 6h11v11"/>',
-  mail: '<rect x="2" y="5" width="20" height="14" rx="2"/><path d="m3 7 9 6 9-6"/>',
+  gear: '<circle cx="12" cy="12" r="3"/><path d="M10 2h4l.6 2.5 2 .9 2.4-1.2 2.8 3-1.4 2.3.6 1.7 2 1v3l-2.7.6-1.2 2 1 2-3 2.1-2.6-1.5-2 .5-1 2H8l-.7-3-2-1-2 .5-2-3 1.4-2-.3-2L1 11V8l3-.6 1.6-2 .1-1.7L9 3z"/>',
+  layers: '<path d="m12 3 10 5-10 5L2 8zM2 12l10 5 10-5M2 16l10 5 10-5"/>',
   image: '<rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="9" cy="9" r="1.5"/><path d="m3 17 5-4 4 3 5-6 4 5"/>',
   activity: '<path d="M21 12a9 9 0 1 1-9-9M16 4l2 1m2 3 1 2" />',
   alert: '<circle cx="12" cy="12" r="9"/><path d="M12 7v6m0 3h.01"/>',
@@ -118,6 +125,7 @@ const ICONS = {
   minus: '<path d="M5 12h14"/>',
   network: '<rect x="8" y="3" width="8" height="6" rx="1"/><path d="M12 9v4M5 17v-4h14v4"/><rect x="2" y="17" width="6" height="4" rx="1"/><rect x="16" y="17" width="6" height="4" rx="1"/>',
   archive: '<rect x="3" y="4" width="18" height="5" rx="1"/><path d="M5 9v11h14V9m-9 4h4"/>',
+  info: '<circle cx="12" cy="12" r="9"/><path d="M12 11v6m0-10v.5"/>',
   help: '<circle cx="12" cy="12" r="9"/><path d="M9.5 9a2.5 2.5 0 0 1 5 0c0 2-2.5 2-2.5 4m0 3h.01"/>',
   folder: '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1z"/>',
   shield: '<path d="M12 3l8 3v6c0 4-3 7-8 9-5-2-8-5-8-9V6z"/><path d="m9 12 2 2 4-4"/>',
@@ -127,6 +135,12 @@ const ICONS = {
   chart: '<path d="M2 12h4l3-6 4 12 3-6h6"/>',
   clock: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
   terminal: '<rect x="3" y="5" width="18" height="14" rx="2"/><path d="m7 9 3 3-3 3m6 0h4"/>',
+  panes: '<rect x="3" y="3" width="18" height="18" rx="2"/><path d="M3 12h18M12 3v18"/>',
+  single: '<rect x="3" y="4" width="18" height="16" rx="2"/>',
+  columns: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M12 4v16"/>',
+  rows: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 12h18"/>',
+  rail: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16M6 8h.1m0 4h.1"/>',
+  expand: '<path d="M4 9V4h5m6 0h5v5M4 15v5h5m6 0h5v-5"/>',
   minimize: '<rect x="3" y="5" width="18" height="14" rx="2"/><path d="M8 14h8"/>',
   plug: '<path d="M8 3v5m8-5v5M6 8h12v4a6 6 0 0 1-12 0zm6 10v3"/>',
   globe: '<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c4 4 4 14 0 18m0-18c-4 4-4 14 0 18"/>',
@@ -149,10 +163,9 @@ const ICONS = {
 };
 const ACTION_ICONS = {
   "copy-node": "copy", "node-note": "note", "add-http": "plus", "add-port-pair": "plus", "node-edit": "edit",
-  "node-delete": "trash", "node-test": "chart", "entry-agent": "plus",
+  "node-delete": "trash", "node-test": "chart",
   "copy-socks": "copy", "copy-http": "copy", "edit-socks": "edit", "edit-http": "edit", restore: "restore",
-  "script-edit": "edit", "script-folder": "folder", "script-delete": "trash",
-  "env-generate": "terminal", "env-scripts": "file", "env-open": "folder",
+  "env-open": "folder",
   "env-edit": "edit", "env-note": "note", "env-remove": "trash",
 };
 const AGENT_NAMES = {claude: "Claude Code", codex: "Codex", gemini: "Gemini CLI",
@@ -227,20 +240,98 @@ function tooltipAttributes(label, focusable = false) {
   return label ? ` data-tooltip="${escapeHtml(label)}"${focusable ? ' tabindex="0"' : ""}` : "";
 }
 
+const sidebarToggle = $("#sidebar-toggle");
+const sidebarPreference = "proxy-manager-sidebar-collapsed";
+document.body.classList.toggle("nav-compact",localStorage.getItem(sidebarPreference) === "1");
+function displaySidebar() {
+  const compact = document.body.classList.contains("nav-compact");
+  const hint = t(compact ? "expandSidebar" : "collapseSidebar");
+  sidebarToggle.dataset.icon = compact ? "right" : "left";
+  sidebarToggle.setAttribute("aria-expanded",String(!compact));
+  sidebarToggle.dataset.tooltip = hint;
+  setLabel(sidebarToggle,hint);
+  for (const link of $$(".sidebar .nav-button, #stop-workbench")) {
+    if (compact) link.dataset.tooltip = link.textContent.trim();
+    else delete link.dataset.tooltip;
+  }
+}
+sidebarToggle.onclick = () => {
+  const compact = document.body.classList.toggle("nav-compact");
+  localStorage.setItem(sidebarPreference,compact ? "1" : "0");
+  displaySidebar();
+  window.dispatchEvent(new Event("resize"));
+};
+
+function folderLink(value, action) {
+  const link = document.createElement("button");
+  link.type = "button";
+  link.className = "tooltip-folder";
+  link.setAttribute("aria-label",t(action.type === "script" ? "openScriptFolderNamed" : "openEnvironmentFolderNamed", {name:value}));
+  link.textContent = value;
+  link.onclick = async () => {
+    try {
+      if (action.type === "cwd") await request("agent-script", {operation:"open-window-directory",id:action.id,directory:value});
+      if (action.type === "environment") await request("agent-environment", {operation:"open",id:action.id});
+      if (action.type === "script") await request("agent-script", {operation:"folder",file:action.file});
+    } catch (error) { toast(errorText(error),true); }
+  };
+  return link;
+}
+
+function renderDetailFields(container, rows) {
+  let interactive = false;
+  container.replaceChildren();
+  const fields = new Map([
+    [t("termTitle"), "terminal"], [t("agentWindowAlias"), "edit"], [t("termType"), "panes"],
+    [t("termCwd"), "folder"], [t("termAgentCwd"), "folder"], [t("termScript"), "file"], [t("termArgs"), "terminal"],
+    [t("termWhen"), "clock"], [t("termNode"), "globe"],
+    [t("termEnv"), "layers"], [t("environmentDirectory"), "folder"], [t("termState"), "activity"],
+  ]);
+  for (const [key, value, action, agent, network] of rows) {
+    const name = document.createElement("span"), detail = document.createElement("bdi");
+    const glyph = fields.get(key) || "note";
+    name.innerHTML = (agent && agentLogo(agent)) || icon(glyph);
+    name.append(key + ":");
+    detail.dataset.field = glyph;
+    if (action) {
+      detail.append(folderLink(value,action));
+      interactive = true;
+    } else detail.textContent = value;
+    if (key === t("termNode") && network) {
+      detail.insertAdjacentHTML("afterbegin", addressFlag(network.region));
+      detail.insertAdjacentHTML("beforeend", nodeMetrics(network));
+      $$(".test-exit-flag", detail).forEach(positionExitFlag);
+    }
+    container.append(name, detail);
+  }
+  return interactive;
+}
+
 function initTooltips() {
   const tooltip = $("#tooltip");
-  let target = null;
+  let target = null, closeTimer, interactive = false, lastX = 0;
   function hide() {
+    clearTimeout(closeTimer);
+    interactive = false;
     target?.removeAttribute("aria-describedby");
     target = null;
     tooltip.hidden = true;
   }
   function position() {
-    const anchor = target.getBoundingClientRect();
+    const launcher = target.closest(".term-launcher");
+    const anchor = (launcher || target.closest(".term-record") || target).getBoundingClientRect();
+    const edge = launcher?.closest("#term-picker")?.getBoundingClientRect().right || anchor.right;
+    const room = innerWidth - edge - 20;
+    tooltip.style.maxWidth = launcher && room >= 240 ? Math.min(520, room) + "px" : "";
     const width = tooltip.offsetWidth;
     const height = tooltip.offsetHeight;
     const above = anchor.top - height - 6;
     const left = anchor.left + (anchor.width - width) / 2;
+    if ((launcher || target.closest("#term-list,.nav-compact .sidebar")) && edge + width + 12 < innerWidth) {
+      tooltip.style.left = edge + 8 + "px";
+      tooltip.style.top = Math.max(8, Math.min(anchor.top,innerHeight-height-8)) + "px";
+      return;
+    }
     tooltip.style.left = `${Math.max(8, Math.min(left, document.documentElement.clientWidth - width - 8))}px`;
     tooltip.style.top = `${Math.max(8, above >= 8 ? above : Math.min(anchor.bottom + 6, window.innerHeight - height - 8))}px`;
   }
@@ -253,7 +344,12 @@ function initTooltips() {
     const layers = $$(":scope > .script-windows-popup, :scope > #wt-history", layer).map(panel => Number(getComputedStyle(panel).zIndex) || 0);
     tooltip.style.zIndex = String(Math.max(30, ...layers) + 1);
     layer.append(tooltip);
-    tooltip.textContent = target.dataset.tooltip;
+    tooltip.classList.toggle("tooltip-fields", target.hasAttribute("data-tooltip-fields"));
+    if (target.hasAttribute("data-tooltip-fields")) {
+      interactive = renderDetailFields(tooltip, JSON.parse(target.dataset.tooltip));
+    } else tooltip.textContent = target.dataset.tooltip;
+    tooltip.classList.toggle("interactive",interactive);
+    tooltip.setAttribute("role",interactive ? "group" : "tooltip");
     tooltip.hidden = false;
     if (target.getAttribute("aria-label") !== tooltip.textContent && target.textContent.trim() !== tooltip.textContent) {
       target.setAttribute("aria-describedby", tooltip.id);
@@ -261,22 +357,65 @@ function initTooltips() {
     position();
   }
   const hasKeyboardFocus = () => target === document.activeElement && target.matches(":focus-visible");
+  function deferHide() {
+    clearTimeout(closeTimer);
+    if (!interactive) return hide();
+    closeTimer = setTimeout(() => {
+      if (!tooltip.matches(":hover") && !$(":focus-visible",tooltip) && !hasKeyboardFocus()) hide();
+    }, 300);
+  }
+  document.addEventListener("pointermove", event => { lastX = event.clientX; }, {passive:true});
   document.addEventListener("pointerover", event => {
-    if (event.pointerType !== "touch") show(event.target.closest("[data-tooltip]"));
+    if (event.pointerType === "touch") return;
+    if (tooltip.contains(event.target)) { clearTimeout(closeTimer); return; }
+    const next = event.target.closest("[data-tooltip]");
+    if (target && next === target) { clearTimeout(closeTimer); return; }
+    // Moving toward the directory links can cross the WT button or a neighboring launcher.
+    if (interactive && next && target.closest(".term-launchers") && next.closest(".term-launchers") &&
+        event.clientX >= lastX && event.clientX < tooltip.getBoundingClientRect().left) {
+      clearTimeout(closeTimer);
+      closeTimer = setTimeout(() => {
+        if (next.matches(":hover")) show(next);
+        else if (!tooltip.matches(":hover")) hide();
+      },300);
+      return;
+    }
+    show(next);
   });
   document.addEventListener("pointerout", event => {
-    if (target?.contains(event.target) && !target.contains(event.relatedTarget) && !hasKeyboardFocus()) hide();
+    if (!target || hasKeyboardFocus()) return;
+    if (tooltip.contains(event.target) && !tooltip.contains(event.relatedTarget)) deferHide();
+    if (target.contains(event.target) && !target.contains(event.relatedTarget)) deferHide();
   });
   document.addEventListener("focusin", event => {
-    if (event.target.matches(":focus-visible")) show(event.target.closest("[data-tooltip]"));
+    if (tooltip.contains(event.target)) clearTimeout(closeTimer);
+    else if (event.target.matches(":focus-visible")) show(event.target.closest("[data-tooltip]"));
   });
-  document.addEventListener("focusout", hide);
-  document.addEventListener("pointerdown", hide);
+  document.addEventListener("focusout", event => {
+    if (!tooltip.contains(event.relatedTarget) && !tooltip.matches(":hover")) hide();
+  });
+  document.addEventListener("pointerdown", event => {
+    if (!tooltip.contains(event.target)) hide();
+  });
   document.addEventListener("keydown", event => {
-    if (event.key === "Escape") hide();
+    if (event.key === "Escape") {
+      if (tooltip.contains(event.target)) target?.focus({preventScroll:true});
+      hide();
+    } else if (interactive && event.key === "Tab") {
+      const links = $$("button",tooltip);
+      if (!event.shiftKey && event.target === target) {
+        event.preventDefault();
+        links[0].focus({preventScroll:true});
+      } else if (event.target === (event.shiftKey ? links[0] : links.at(-1))) {
+        if (event.shiftKey) event.preventDefault();
+        target?.focus({preventScroll:true});
+        hide();
+      }
+    }
   });
-  function viewportChanged() {
-    if (!target) return;
+  function viewportChanged(event) {
+    if (!target || event.target === tooltip) return;
+    if (interactive && event.type === "scroll" && !event.target.contains(target)) return;
     const anchor = target.getBoundingClientRect();
     if (hasKeyboardFocus() && anchor.bottom > 0 && anchor.top < window.innerHeight) position();
     else hide();
@@ -301,12 +440,20 @@ function scriptRunLabel(path, count) {
 // Keep a reply visible after WT's foreground read receipt, until the row is actually visited.
 const hasWindowReply = row => !row.closed && (row.unreadReply || row.workState === "done");
 
+// Older running terminal hosts forward both blinking Codex title frames verbatim.
+function windowPhase(row) {
+  if (row.closed) return "";
+  if (/^\s*(?:\[\s*[!.]\s*\]\s*)?action required(?=\s*(?:$|[|·:：—–]| - ))/i.test(row.title || "")) return "attention";
+  return row.workState || (hasWindowReply(row) ? "done" : "");
+}
+
 function taskbarCounts(rows) {
   const counts = {working:0, attention:0, unknown:0, unread:0};
   for (const row of rows) {
     if (row.closed) continue;
     if (hasWindowReply(row)) counts.unread++;
-    if (["working", "attention", "unknown"].includes(row.workState)) counts[row.workState]++;
+    const phase = windowPhase(row);
+    if (["working", "attention", "unknown"].includes(phase)) counts[phase]++;
   }
   return counts;
 }
@@ -468,21 +615,12 @@ const taskbarStatus = (() => {
   };
 })();
 
+const taskIcons = {working: "activity", done: "check", attention: "alert", unknown: "help"};
+const taskLabel = phase => icon(taskIcons[phase]) + escapeHtml(t("windowTask." + phase));
+
 function initScriptWindows() {
-  const template = $("#script-windows-template");
-  const panelViews = new Map();
-  let panels = new Map(), panelTab;
-  let windows = new Map();
   const index = new Map(), streamIcons = new Map();
-  let deferredDraw = false;
-  let preview, active, timer, stream, streamToken, drag, restored;
-  let pendingComposer;
-  let activeComposer;
-  let composerSequence = 0;
-  let composerRequest = Promise.resolve();
-  let rowPress, windowDrag;
-  let sequence = 0;
-  let windowOrder = {};
+  let stream, streamToken;
   let emojiCatalog;
   const iconUrls = new Map();
   function iconImageUrl(pixels) {
@@ -523,501 +661,9 @@ function initScriptWindows() {
       bitmap.close();
     }
   }
-  async function emojiPreview(glyph) {
-    if (!glyph) return "";
-    const canvas = document.createElement("canvas");
-    canvas.width = canvas.height = 40;
-    const context = canvas.getContext("2d");
-    if (!context) return "";
-    try { await document.fonts.load('28px "Workbench Emoji"', glyph); } catch {}
-    context.font = '28px "Workbench Emoji", "Segoe UI Emoji", sans-serif';
-    context.textAlign = "center";
-    context.textBaseline = "middle";
-    context.fillText(glyph, 20, 21, 38);
-    return btoa(String.fromCharCode(...context.getImageData(0, 0, 40, 40).data));
-  }
-  const sessions = file => {
-    const key = scriptWindowKey(file);
-    const rows = windows.get(key) || [];
-    const order = new Map((windowOrder[key] || []).map((id, index) => [id, index]));
-    return [...rows].sort((a, b) => (order.get(a.id) ?? order.size) - (order.get(b.id) ?? order.size));
-  };
-  const count = file => sessions(file).filter(row => !row.closed).length;
-  const launch = control => control.closest(".script-launch");
-  const controlFor = element => element.closest(".script-launch")?.querySelector("[data-terminal-script]");
-  const badgeFor = control => $(".script-window-count", launch(control));
-  const unreadControl = $("#unread-window-replies");
-  const unreadWindows = () => [...windows.values()].flat().filter(hasWindowReply)
-    .sort((first, second) => Math.max(second.replyAt || 0, second.workAt || 0) -
-      Math.max(first.replyAt || 0, first.workAt || 0));
-  const taskIcons = {working: "activity", done: "check", attention: "alert", unknown: "help"};
-  let elapsedTimer;
-  function updateWorkTimes() {
-    clearTimeout(elapsedTimer);
-    if (document.hidden) return;
-    const clocks = $$(".script-window-work time");
-    for (const clock of clocks) {
-      const seconds = Math.max(0, Math.floor((Date.now() - Number(clock.dataset.since)) / 1000));
-      const parts = [Math.floor(seconds / 60) % 60, seconds % 60];
-      if (seconds >= 3600) parts.unshift(Math.floor(seconds / 3600));
-      const label = parts.map(n => String(n).padStart(2, "0")).join(":");
-      if (clock.textContent !== label) clock.textContent = label;
-    }
-    if (clocks.length) elapsedTimer = setTimeout(updateWorkTimes, 1000);
-  }
-  function workBadge(row, phase, name) {
-    if (row.closed) return "";
-    const id = escapeHtml(row.id);
-    if (!phase) return row.unreadReply ? '<button type="button" class="script-window-reply" data-view-window-reply="' +
-      id + '"' + tooltipAttributes(t("viewWindowReplyNamed",{name})) + '>' + escapeHtml(t("windowUnreadReply")) + '</button>' : "";
-    const timer = phase === "working" && Number.isSafeInteger(row.workAt) ?
-      '<time data-since="' + row.workAt + '"></time>' : "";
-    const body = icon(taskIcons[phase]) + escapeHtml(t("windowTask." + phase)) + timer;
-    const hint = tooltipAttributes(t("windowTaskHint." + (phase === "working" && row.workMatched ? "matched" : phase), {name}));
-    if (phase === "working") return '<span class="script-window-work"' + hint + '>' + body + '</span>';
-    const attr = phase === "done" ? "data-view-window-reply" : "data-inspect-window";
-    return '<button type="button" class="script-window-work" ' + attr + '="' + id + '"' + hint + '>' + body + '</button>';
-  }
-
-  async function viewWindowReply(id) {
-    try {
-      const result = await request("agent-script", {operation: "view-window-reply", id, workAt:index.get(id)?.workAt});
-      if (!result.focused) toast(t("agentWindowFlashing"));
-    } catch (error) {
-      toast(errorText(error), true);
-    }
-  }
-  unreadControl.addEventListener("click", () => {
-    const reply = unreadWindows()[0];
-    if (reply) viewWindowReply(reply.id);
-  });
-  const columnEdge = control => (control.closest(".entry-files") || control.closest(".script-record")).getBoundingClientRect().left;
-  const useBottom = control => innerWidth <= 760 || columnEdge(control) < 262;
-  const storageKey = () => `proxy-manager-window-panels:${state.configPath}${panelTab === "nodes" ? "" : ":" + panelTab}`;
-  const orderKey = () => `proxy-manager-window-order:${state.configPath}`;
   const searchText = value => String(value ?? "").normalize("NFKC").toLowerCase().replace(/[\ufe0e\ufe0f]/g, "").replaceAll("\\", "/");
-
-  function moveWindow(panel, source, target, after) {
-    const order = sessions(panel.file).map(row => row.id);
-    if (source === target || !order.includes(source) || !order.includes(target)) return;
-    order.splice(order.indexOf(source), 1);
-    order.splice(order.indexOf(target) + Number(after), 0, source);
-    windowOrder[panel.key] = order;
-    try { localStorage.setItem(orderKey(), JSON.stringify(windowOrder)); } catch {}
-    draw(panel);
-  }
-
-  function remember() {
-    try {
-      sessionStorage.setItem(storageKey(), JSON.stringify([...panels.values()].filter(panel => panel.fixed)
-        .map(({file, agent, left, top, bottom, width, height, search}) =>
-          ({file, agent, left, top, bottom, width, height, query: search.value}))));
-    } catch {}
-  }
-
-  function syncControls(changed) {
-    const unread = unreadWindows();
-    unreadControl.classList.toggle("hidden", !unread.length);
-    if (unread.length) {
-      setLabel(unreadControl, t("unreadWindowReplies", {count: unread.length}));
-      unreadControl.dataset.tooltip = t("openNewestWindowReply");
-    }
-    for (const control of $$("[data-terminal-script]")) {
-      if (changed && !changed.has(scriptWindowKey(control.dataset.id))) continue;
-      const badge = badgeFor(control);
-      const number = count(control.dataset.id);
-      const history = sessions(control.dataset.id).length - number;
-      const newReplies = sessions(control.dataset.id).filter(hasWindowReply).length;
-      const panel = panels.get(scriptWindowKey(control.dataset.id));
-      badge.textContent = number || (history ? "0" : "");
-      badge.hidden = !number && !history;
-      badge.classList.toggle("has-history", !number && history > 0);
-      badge.classList.toggle("has-unread", newReplies > 0);
-      const windowLabel = history ? t("showWindowHistory", {count: number, history}) : t("showScriptWindows", {count: number});
-      badge.setAttribute("aria-label", newReplies ? `${windowLabel} · ${t("unreadWindowReplies", {count: newReplies})}` : windowLabel);
-      badge.setAttribute("aria-pressed", !!panel?.fixed);
-      control.setAttribute("aria-label", scriptRunLabel(control.dataset.id, number));
-      for (const element of [control, badge]) {
-        element.setAttribute("aria-expanded", !!panel);
-        if (panel) element.setAttribute("aria-controls", panel.element.id);
-        else element.removeAttribute("aria-controls");
-      }
-    }
-  }
-
-  function cancelClose() {
-    clearTimeout(timer);
-    timer = null;
-  }
-
-  function raise(panel) {
-    if (active === panel) return;
-    active?.element.classList.remove("is-front");
-    active = panel;
-    panel.element.classList.add("is-front");
-    panel.element.style.zIndex = String(32 + sequence++);
-  }
-
-  function close(panel, restoreFocus = false) {
-    if (preview === panel) {
-      preview = null;
-      cancelClose();
-    }
-    if (active === panel) active = null;
-    if (drag?.panel === panel) drag = null;
-    if (windowDrag?.panel === panel) windowDrag = null;
-    panels.delete(panel.key);
-    panel.element.remove();
-    syncControls();
-    if (panel.fixed) remember();
-    if (!restoreFocus) return;
-    const control = $$("[data-terminal-script]").find(item => scriptWindowKey(item.dataset.id) === panel.key &&
-      item.getClientRects().length);
-    if (control) {
-      // Return focus without reopening the preview that was just dismissed.
-      suppressFocus = true;
-      (badgeFor(control).hidden ? control : badgeFor(control)).focus({preventScroll: true});
-      suppressFocus = false;
-    }
-  }
-
-  let suppressFocus = false;
-  const hide = () => { if (preview) close(preview); };
-
-  function place(panel) {
-    const {element, anchor} = panel;
-    if (!panel.fixed) {
-      if (!anchor?.isConnected || useBottom(anchor)) return close(panel);
-      const box = anchor.getBoundingClientRect();
-      if (box.bottom <= 0 || box.top >= innerHeight) return close(panel);
-      const edge = columnEdge(anchor);
-      const width = Math.min(500, edge - 14);
-      element.style.width = `${width}px`;
-      element.style.left = `${edge - width - 6}px`;
-      element.style.top = `${Math.max(8, Math.min(box.top - 4, innerHeight - element.offsetHeight - 8))}px`;
-      return;
-    }
-    const bottom = panel.bottom || innerWidth <= 760;
-    const resized = !bottom && Number.isFinite(panel.width) && Number.isFinite(panel.height);
-    element.classList.toggle("is-bottom", bottom);
-    element.classList.toggle("is-resized", resized);
-    element.style.width = resized ? `${Math.min(panel.width, document.documentElement.clientWidth - 16)}px` : "";
-    element.style.height = resized ? `${Math.min(panel.height, innerHeight - 16)}px` : "";
-    if (bottom) {
-      element.style.removeProperty("left");
-      element.style.removeProperty("top");
-    } else {
-      element.style.left = `${Math.max(8, Math.min(panel.left, document.documentElement.clientWidth - element.offsetWidth - 8))}px`;
-      element.style.top = `${Math.max(8, Math.min(panel.top, innerHeight - element.offsetHeight - 8))}px`;
-    }
-  }
-
-  function resizePanel(panel, bounds, dx, dy) {
-    pin(panel);
-    Object.assign(panel, {
-      bottom: false, left: bounds.left, top: bounds.top,
-      width: Math.max(340, Math.min(bounds.width + dx, document.documentElement.clientWidth - 16)),
-      height: Math.max(260, Math.min(bounds.height + dy, innerHeight - 16)),
-    });
-    place(panel);
-  }
-
-  function pin(panel) {
-    if (panel.fixed) return;
-    const bounds = panel.element.getBoundingClientRect();
-    Object.assign(panel, {fixed: true, bottom: useBottom(panel.anchor), left: bounds.left, top: bounds.top, anchor: null});
-    if (preview === panel) preview = null;
-    cancelClose();
-    panel.pinButton.setAttribute("aria-pressed", "true");
-    place(panel);
-    syncControls();
-    remember();
-  }
-
-  function finishRowPress(press) {
-    if (rowPress !== press) return;
-    rowPress = null;
-    if (press.redraw && press.panel.element.isConnected) draw(press.panel);
-  }
-
-  function beginRowPress(panel, input) {
-    if (rowPress && rowPress.panel !== panel) finishRowPress(rowPress);
-    rowPress = {panel, input, redraw: rowPress?.redraw};
-  }
-
-  function releaseRowPress(input) {
-    const press = rowPress;
-    if (!press || press.input !== input) return;
-    // The browser dispatches click after pointerup or Space keyup.
-    requestAnimationFrame(() => finishRowPress(press));
-  }
-
-  function draw(panel, changed) {
-    // Keep the button and its position intact until the in-progress activation ends.
-    if (windowDrag?.panel === panel) return;
-    if (rowPress?.panel === panel) {
-      rowPress.redraw = true;
-      return;
-    }
-    const {element, list, editor, file, search} = panel;
-    const allRows = sessions(file);
-    const terms = searchText(search.value).trim().split(/\s+/).filter(Boolean);
-    const rows = allRows.filter(row => {
-      const fields = [row.title, row.alias, row.emoji, row.cwd, row.agentCwd].map(searchText);
-      return terms.every(term => fields.some(field => field.includes(term)));
-    });
-    const focused = list.contains(document.activeElement) ? document.activeElement : null;
-    const scroll = list.scrollTop;
-    if (panel.editing && !allRows.some(row => row.id === panel.editing)) {
-      panel.editing = null;
-      panel.closeEmojiCatalog?.();
-      editor.classList.add("hidden");
-    }
-    const view = document.createElement("template");
-    const previous = new Map($$("[data-window-record-id]", list).map(row => [row.dataset.windowRecordId, row]));
-    // A title change can also make a row enter or leave the filtered list.
-    if ((previous.size > 1) !== (rows.length > 1)) changed = null;
-    view.innerHTML = rows.length ? rows.map(row => {
-      const id = escapeHtml(row.id);
-      if (changed instanceof Set && !changed.has(row.id) && previous.has(row.id)) {
-        return `<div data-reuse-id="${id}"></div>`;
-      }
-      const composing = !row.closed && row.id === (activeComposer || pendingComposer?.id);
-      const status = t(row.closed ? "windowClosed" : composing ? "windowComposing" : row.foreground ? "windowForeground" : "windowBackground");
-      const statusClass = row.closed ? " is-closed" :
-        row.foreground ? " is-active is-foreground" : row.lastActive ? " is-active is-recent" : "";
-      const name = row.alias || row.title;
-      const phase = !row.closed && Object.hasOwn(taskIcons, row.workState) ? row.workState : "";
-      const argsEditable = state.agentWindowArguments &&
-        (row.canEditArguments || ["claude", "codex", "gemini", "antigravity"].includes(panel.agent));
-      const directory = row.agentCwd || row.cwd;
-      const pathSplit = directory ? Math.max(directory.lastIndexOf("\\"), directory.lastIndexOf("/")) + 1 : 0;
-      const directoryText = directory ? `<span class="script-window-directory" dir="ltr"${tooltipAttributes(directory)}>
-          <span>${escapeHtml(directory.slice(0, pathSplit))}</span><strong>${escapeHtml(directory.slice(pathSplit))}</strong>
-        </span>` : "";
-      const directoryButton = directory && state.agentWindowDirectoryLinks
-        ? `<button type="button" class="icon-button script-window-directory-button" data-window-directory="${escapeHtml(directory)}"
-            aria-label="${escapeHtml(t("openWindowDirectoryNamed", {path: directory}))}"${tooltipAttributes(`${t("openWindowDirectory")}\n${directory}`)}>${icon("folder")}</button>` : "";
-      const contents = `
-          <span class="script-window-label"><strong${tooltipAttributes(row.title)}>${escapeHtml(row.title).replaceAll("⠋", '<span class="wt-busy-glyph">⠋</span>')}</strong>${row.alias ? ` <small class="script-window-alias"${tooltipAttributes(row.alias)}>${escapeHtml(row.alias)}</small>` : ""}${row.draft ? `<span class="script-window-draft" role="img" aria-label="${escapeHtml(t("windowHasDraft"))}"${tooltipAttributes(t("windowHasDraft"))}></span>` : ""}</span>
-          ${directoryText}
-          ${row.arguments ? `<code class="script-window-arguments"${tooltipAttributes(row.arguments)}>${escapeHtml(row.arguments)}</code>` : ""}`;
-      const open = `<button type="button" class="icon-button script-window-open" data-open-window="${id}" aria-label="${escapeHtml(t("openAgentWindowNamed", {name}))}"${tooltipAttributes(t("openAgentWindow"))}>${icon("power")}</button>`;
-      const terminate = `<button type="button" class="icon-button script-window-terminate" data-terminate-window="${id}" aria-label="${escapeHtml(t("closeAgentWindowNamed", {name}))}"${tooltipAttributes(t("closeAgentWindow"))}>${icon("powerOff")}</button>`;
-      const symbol = windowSymbol(row);
-      const badge = symbol ? `<span class="script-window-emoji">${symbol}</span>` : "";
-      return `<div class="script-window-row${statusClass}${phase ? " has-task task-" + phase : ""}${composing ? " is-composing" : ""}${directoryButton ? " has-directory-button" : ""}" data-window-record-id="${id}">
-        ${badge || rows.length > 1 ? `<div class="script-window-rail">
-          ${badge}
-          ${rows.length > 1 ? `<button type="button" class="icon-button script-window-grip" data-order-window="${id}" draggable="true" aria-label="${escapeHtml(t("reorderAgentWindow", {name}))}">${icon("grip")}</button>` : ""}
-        </div>` : ""}
-        ${row.closed
-          ? `<div class="script-window-info">${contents}</div>`
-          : `<button type="button" id="${element.id}-window-${id}" class="script-window-focus" data-window-id="${id}"${composing || (!pendingComposer && row.lastActive) ? ' aria-current="true"' : ""}>${contents}</button>`}
-        ${directoryButton}
-        <div class="script-window-state-labels">
-          ${workBadge(row, phase, name)}
-          <span class="script-window-status">${escapeHtml(status)}</span>
-        </div>
-        <div class="script-window-buttons">
-          ${state.windowMessages ? `<button type="button" class="icon-button wt-message-count" data-history-window="${id}" aria-label="${escapeHtml(t("wtHistoryCount", {count: row.messageCount || 0}))}"${tooltipAttributes(t("wtHistoryCount", {count: row.messageCount || 0}))}>${icon("chat")}${row.messageCount ? `<b>${row.messageCount > 99 ? "99+" : row.messageCount}</b>` : ""}</button>` : ""}
-          ${row.closed ? open : state.agentWindowRecovery ? terminate : ""}
-          ${state.agentWindowAliases ? `<button type="button" class="icon-button script-window-rename" data-rename-window="${id}" aria-label="${escapeHtml(t("renameAgentWindow", {name}))}"${tooltipAttributes(t("renameAgentWindow", {name}))}>${icon("edit")}</button>` : ""}
-          ${argsEditable ? `<button type="button" class="icon-button script-window-rename${row.arguments ? " has-arguments" : ""}" data-edit-window-args="${id}" aria-label="${escapeHtml(t("editAgentWindowArguments"))}"${tooltipAttributes(t("editAgentWindowArguments"))}>${icon("terminal")}</button>` : ""}
-          ${state.agentWindowArguments ? `<button type="button" class="icon-button script-window-terminate" data-forget-window="${id}" aria-label="${escapeHtml(t("forgetAgentWindow"))}"${tooltipAttributes(t("forgetAgentWindow"))}>${icon("trash")}</button>` : ""}
-        </div>
-      </div>`;
-    }).join("") : `<p class="script-window-empty" role="status">${escapeHtml(t(terms.length ? "noMatchingScriptWindows" : "noOpenScriptWindows"))}</p>`;
-
-    // Keep each row attached so live title updates cannot restart or cancel its state animation.
-    const nextRows = Array.from(view.content.children, next => {
-      if (next.dataset.reuseId) return previous.get(next.dataset.reuseId);
-      const current = previous.get(next.dataset.windowRecordId);
-      if (!current) return next;
-      if (current.className !== next.className) {
-        const gainedForeground = next.classList.contains("is-foreground") && !next.classList.contains("is-composing") &&
-          !current.classList.contains("is-foreground");
-        current.toggleAttribute("data-foreground-pulse", gainedForeground && !matchMedia("(prefers-reduced-motion: reduce)").matches);
-        current.className = next.className;
-      }
-      if (current.innerHTML !== next.innerHTML) current.replaceChildren(...next.childNodes);
-      return current;
-    });
-    const retained = new Set(nextRows);
-    for (const row of Array.from(list.children)) {
-      if (!retained.has(row)) row.remove();
-    }
-    nextRows.forEach((row, index) => {
-      if (list.children[index] !== row) list.insertBefore(row, list.children[index] || null);
-    });
-    syncKeyboardWindow(panel);
-    if ($(".script-window-work time",list)) updateWorkTimes();
-    list.scrollTop = scroll;
-    if (focused && document.activeElement !== focused) {
-      const replacement = $$("button", list).find(button => Object.entries(focused.dataset)
-        .some(([key, value]) => button.dataset[key] === value));
-      (replacement || panel.closeButton).focus({preventScroll: true});
-    }
-    place(panel);
-  }
-
-  async function activateWindow(row, windowButton, event, opening, quoteId, quoteReply = false) {
-    const id = row.id;
-    if (opening) windowButton.disabled = true;
-    let selection;
-    try {
-      const record = windowButton.closest(".script-window-row");
-      const close = record?.querySelector("[data-terminate-window]");
-      const bounds = (close || windowButton).getBoundingClientRect();
-      const left = event.detail ? event.screenX - event.clientX : window.screenX;
-      const top = event.detail ? event.screenY - event.clientY : window.screenY + window.outerHeight - window.innerHeight;
-      const x = Math.round((left + bounds.right + 7) * devicePixelRatio);
-      const y = Math.round((top + bounds.top) * devicePixelRatio);
-      const rect = (record || windowButton).getBoundingClientRect();
-      const below = Math.round((top + rect.bottom + 7) * devicePixelRatio);
-      const clip = record?.closest(".script-windows-list")?.getBoundingClientRect() || rect;
-      const rowBounds = record && event.detail ? [
-        Math.floor((left + Math.max(rect.left, clip.left)) * devicePixelRatio),
-        Math.floor((top + Math.max(rect.top, clip.top)) * devicePixelRatio),
-        Math.ceil((left + Math.min(rect.right, clip.right)) * devicePixelRatio),
-        Math.ceil((top + Math.min(rect.bottom, clip.bottom)) * devicePixelRatio),
-      ] : undefined;
-      if (!opening) {
-        pendingComposer = selection = {id, sequence: ++composerSequence};
-        panels.forEach(draw);
-        setTimeout(() => {
-          if (pendingComposer !== selection) return;
-          pendingComposer = undefined;
-          panels.forEach(draw);
-        }, 1600);
-      }
-      if (opening) {
-        await request("agent-script", {operation: "restore-window", id});
-        toast(t("agentWindowRestoring"));
-      } else {
-        await wtHistory.flushDraft(id);
-        const previewImage = await emojiPreview(row.emoji);
-        const operation = composerRequest.then(() => {
-          if (selection.sequence !== composerSequence) return;
-          return request("agent-script", {operation: "compose-window", id, workAt:row.workAt, x, y, below, rowBounds, language, quoteId, quoteReply, emojiPreview: previewImage});
-        });
-        composerRequest = operation.catch(() => {});
-        const result = await operation;
-        if (result && selection.sequence === composerSequence && !result.focused) toast(t("agentWindowFlashing"));
-      }
-    } catch (error) {
-      if (selection && pendingComposer === selection) {
-        pendingComposer = undefined;
-        panels.forEach(draw);
-      }
-      toast(errorText(error), true);
-    }
-    finally { if (opening) windowButton.disabled = false; }
-  }
-
-  function syncKeyboardWindow(panel, scroll = false) {
-    const {list, search} = panel;
-    let active;
-    for (const row of $$(".script-window-row", list)) {
-      const control = $("[data-window-id]", row);
-      const selected = !!control && control.dataset.windowId === panel.keyboardWindow;
-      row.classList.toggle("is-keyboard-choice", selected);
-      if (selected) active = control;
-    }
-    if (!active) {
-      search.removeAttribute("aria-activedescendant");
-      return;
-    }
-    search.setAttribute("aria-activedescendant", active.id);
-    if (scroll) {
-      const item = active.closest(".script-window-row").getBoundingClientRect();
-      const area = list.getBoundingClientRect();
-      if (item.top < area.top) list.scrollTop -= area.top - item.top;
-      else if (item.bottom > area.bottom) list.scrollTop += item.bottom - area.bottom;
-    }
-  }
-
-  function createPanel(file, agent, parent, options) {
-    const element = template.content.firstElementChild.cloneNode(true);
-    element.id = `script-window-panel-${++sequence}`;
-    const heading = $(".script-windows-heading", element);
-    heading.textContent = file.split(/[\\/]/).at(-1);
-    element.setAttribute("aria-label", heading.textContent);
-    $(".script-windows-logo", element).innerHTML = agentLogo(agent) || icon("terminal");
-    $(".script-window-path", element).textContent = scriptAbsolutePath(file);
-    const list = $(".script-windows-list", element);
-    const search = $(".script-window-search", element);
-    const resize = $(".script-window-resize", element);
-    const editor = $(".script-window-editor", element);
-    const newButton = $("[data-new-window]", element);
-    const pinButton = $("[data-pin-window-panel]", element);
-    const closeButton = $("[data-close-window-panel]", element);
-    const header = $(".script-windows-header", element);
-    const panel = {key: scriptWindowKey(file), file, agent, element, list, editor, search, pinButton, closeButton, ...options};
-    search.value = panel.query || "";
-    search.placeholder = t("filterScriptWindows");
-    search.setAttribute("aria-label", search.placeholder);
-    search.setAttribute("aria-description", t("filterScriptWindowsKeyboard"));
-    search.dataset.tooltip = t("filterScriptWindowsKeyboard");
-    list.id = `${element.id}-results`;
-    search.setAttribute("aria-controls", list.id);
-    resize.dataset.tooltip = t("resizeScriptWindowPanel");
-    resize.setAttribute("aria-label", resize.dataset.tooltip);
-    search.addEventListener("input", () => {
-      panel.keyboardWindow = undefined;
-      list.scrollTop = 0;
-      draw(panel);
-      if (panel.fixed) remember();
-    });
-    search.addEventListener("keydown", event => {
-      if (event.isComposing || !["ArrowUp", "ArrowDown", "Enter"].includes(event.key)) return;
-      event.preventDefault();
-      const choices = $$("[data-window-id]", list);
-      if (!choices.length) return;
-      const index = choices.findIndex(button => button.dataset.windowId === panel.keyboardWindow);
-      if (event.key === "Enter") {
-        (choices[index] || choices[0]).click();
-        return;
-      }
-      const next = event.key === "ArrowDown" ? (index + 1) % choices.length :
-        (index < 0 ? choices.length - 1 : (index - 1 + choices.length) % choices.length);
-      panel.keyboardWindow = choices[next].dataset.windowId;
-      syncKeyboardWindow(panel, true);
-    });
-    let sizing;
-    resize.addEventListener("pointerdown", event => {
-      if (event.button !== 0 || sizing) return;
-      sizing = {pointer: event.pointerId, x: event.clientX, y: event.clientY, bounds: element.getBoundingClientRect()};
-      resize.setPointerCapture(event.pointerId);
-    });
-    resize.addEventListener("pointermove", event => {
-      if (sizing?.pointer !== event.pointerId) return;
-      resizePanel(panel, sizing.bounds, event.clientX - sizing.x, event.clientY - sizing.y);
-    });
-    resize.addEventListener("lostpointercapture", () => {
-      sizing = null;
-      if (panel.fixed) remember();
-    });
-    resize.addEventListener("keydown", event => {
-      const delta = {ArrowLeft: [-24, 0], ArrowRight: [24, 0], ArrowUp: [0, -24], ArrowDown: [0, 24]}[event.key];
-      if (!delta) return;
-      event.preventDefault();
-      event.stopPropagation();
-      resizePanel(panel, element.getBoundingClientRect(), ...delta);
-      remember();
-    });
-    pinButton.innerHTML = icon("pin");
-    closeButton.innerHTML = icon("close");
-    newButton.innerHTML = icon("plus");
-    newButton.dataset.tooltip = t("newAgentWindow");
-    newButton.setAttribute("aria-label", t("newAgentWindow"));
-    newButton.classList.toggle("hidden", !state.agentWindowRecovery);
-    pinButton.setAttribute("aria-label", t("pinScriptWindowPanel"));
-    closeButton.setAttribute("aria-label", t("closeScriptWindowPanel"));
-    pinButton.setAttribute("aria-pressed", !!panel.fixed);
-    $$("[data-i18n]", element).forEach(control => setLabel(control, t(control.dataset.i18n)));
-    const aliasInput = editor.elements.alias;
-    aliasInput.placeholder = t(aliasInput.dataset.placeholder);
+  function createAvatarEditor(editor, element, {isEditing, onLayout = () => {}, onPreview}) {
+    const aliasError = $(".form-error", editor);
     const emojiEditor = $(".script-window-emoji-editor", editor);
     const emojiInput = editor.elements.emoji;
     const emojiPresets = $(".script-window-emoji-presets", editor);
@@ -1049,9 +695,10 @@ function initScriptWindows() {
       else imagePreview.removeAttribute("src");
       imagePreview.classList.toggle("hidden", !url);
       emojiDraft.classList.toggle("hidden", emojiInput.value.trim() === savedEmoji && draftIcon === savedIcon);
+      onPreview?.({emoji:emojiInput.value.trim(), iconImage:draftIcon});
     }
     function chooseEmoji(value) {
-      if (!panel.editing) return;
+      if (!isEditing()) return;
       aliasError.textContent = "";
       pendingIconUpload = undefined;
       draftIcon = "";
@@ -1067,7 +714,7 @@ function initScriptWindows() {
     iconFile.addEventListener("change", async () => {
       const file = iconFile.files[0];
       iconFile.value = "";
-      if (!file || !panel.editing) return;
+      if (!file || !isEditing()) return;
       if (file.size > 10 * 1024 * 1024) {
         aliasError.textContent = t("agentWindowIconTooLarge");
         return;
@@ -1090,9 +737,8 @@ function initScriptWindows() {
       catalogPanel.classList.toggle("hidden", !visible);
       element.classList.toggle("is-choosing-emoji", visible);
       catalogToggle.setAttribute("aria-expanded", String(visible));
-      place(panel);
+      onLayout();
     };
-    panel.closeEmojiCatalog = () => setCatalogVisible(false);
     const renderCatalog = () => {
       if (!catalogGroups || catalogPanel.classList.contains("hidden")) return;
       const terms = searchText(catalogSearch.value).trim().split(/\s+/).filter(Boolean);
@@ -1100,7 +746,8 @@ function initScriptWindows() {
       const matches = source.filter(item => terms.every(term => searchText(item.join(" ")).includes(term)));
       const styles = getComputedStyle(element);
       const bottomPadding = parseFloat(styles.paddingBottom) + parseFloat(styles.borderBottomWidth);
-      const controls = editor.offsetTop + editor.offsetHeight - catalogGrid.offsetHeight + bottomPadding;
+      const controls = (element.matches("dialog") ? element.offsetHeight : editor.offsetTop + editor.offsetHeight + bottomPadding)
+        - catalogGrid.offsetHeight;
       const cellStep = 34;
       const columns = Math.max(1, Math.floor((catalogGrid.clientWidth + 2) / cellStep));
       const rows = Math.max(1, Math.floor((innerHeight - 16 - controls + 2) / cellStep));
@@ -1126,9 +773,8 @@ function initScriptWindows() {
         : t("agentWindowEmoji.empty");
       pages[0].disabled = catalogIndex === 0;
       pages[1].disabled = start + size >= matches.length;
-      place(panel);
+      onLayout();
     };
-    panel.resizeEmojiCatalog = renderCatalog;
     catalogToggle.addEventListener("click", async () => {
       if (!catalogPanel.classList.contains("hidden")) {
         setCatalogVisible(false);
@@ -1152,7 +798,7 @@ function initScriptWindows() {
           return;
         }
       }
-      if (catalogPanel.classList.contains("hidden") || !panel.editing) return;
+      if (catalogPanel.classList.contains("hidden") || !isEditing()) return;
       renderCatalog();
       catalogSearch.focus();
     });
@@ -1173,6 +819,7 @@ function initScriptWindows() {
     });
     catalogPanel.addEventListener("keydown", event => {
       if (event.key === "Escape") {
+        event.preventDefault();
         event.stopPropagation();
         setCatalogVisible(false);
         catalogToggle.focus();
@@ -1200,476 +847,47 @@ function initScriptWindows() {
       control.addEventListener("click", () => chooseEmoji(value));
       emojiPresets.append(control);
     }
-    const aliasError = $(".form-error", editor);
-    panels.set(panel.key, panel);
-    parent.append(element);
-
-    function finishEditing() {
-      const key = panel.editArguments ? "editWindowArgs" : "renameWindow";
-      const button = $$("button", list).find(item => item.dataset[key] === panel.editing);
-      panel.editing = null;
-      panel.pendingEdit = null;
-      pendingIconUpload = undefined;
-      setCatalogVisible(false);
-      editor.classList.add("hidden");
-      (button || closeButton).focus({preventScroll: true});
-      place(panel);
-    }
-
-    element.addEventListener("pointerdown", () => raise(panel));
-    element.addEventListener("focusin", () => raise(panel));
-    list.addEventListener("animationend", event => {
-      if (event.animationName === "script-window-foreground-pulse") event.target.removeAttribute("data-foreground-pulse");
-    });
-    element.addEventListener("keydown", event => {
-      if (event.key !== "Escape" || event.isComposing) return;
-      event.preventDefault();
-      event.stopPropagation();
-      if (event.target === search && search.value) {
-        search.value = "";
-        search.dispatchEvent(new Event("input"));
-      } else if (panel.editing) finishEditing();
-      else close(panel, true);
-    });
-    pinButton.addEventListener("click", () => pin(panel));
-    closeButton.addEventListener("click", () => close(panel, true));
-    newButton.addEventListener("click", async () => {
-      newButton.disabled = true;
-      try {
-        const result = await request("agent-script", {operation: "run", file});
-        if (result.managed === false) toast(t("agentWindowUnmanaged"));
-      } catch (error) { toast(errorText(error), true); }
-      finally { newButton.disabled = false; }
-    });
-    header.addEventListener("pointerdown", event => {
-      if (event.button !== 0 || event.target.closest("button")) return;
-      drag = {panel, pointer: event.pointerId, x: event.clientX, y: event.clientY, bounds: element.getBoundingClientRect()};
-      header.setPointerCapture(event.pointerId);
-    });
-    header.addEventListener("pointermove", event => {
-      if (drag?.panel !== panel || drag.pointer !== event.pointerId) return;
-      const dx = event.clientX - drag.x;
-      const dy = event.clientY - drag.y;
-      if (!drag.moved && Math.hypot(dx, dy) < 4) return;
-      drag.moved = true;
-      pin(panel);
-      panel.bottom = false;
-      panel.left = drag.bounds.left + dx;
-      panel.top = drag.bounds.top + dy;
-      place(panel);
-    });
-    header.addEventListener("lostpointercapture", () => {
-      if (drag?.panel !== panel) return;
-      if (drag.moved) {
-        const bounds = element.getBoundingClientRect();
-        panel.left = bounds.left;
-        panel.top = bounds.top;
-        remember();
-      }
-      drag = null;
-    });
-    $("[data-cancel-window-alias]", editor).addEventListener("click", finishEditing);
-    editor.addEventListener("submit", async event => {
-      event.preventDefault();
-      const id = panel.editing;
-      const edit = panel.pendingEdit;
-      const submit = $('button[type="submit"]', editor);
-      if (!id || submit.disabled || pendingIconUpload) return;
-      if (panel.argumentTemplate && /^(?:resume|--resume)\s+UUID(?:\s|$)/.test(aliasInput.value.trimStart())) {
-        aliasError.textContent = t("agentWindowReplaceUUID");
-        const index = aliasInput.value.indexOf("UUID");
-        aliasInput.focus();
-        aliasInput.setSelectionRange(index, index + 4);
-        return;
-      }
-      submit.disabled = true;
-      aliasError.textContent = "";
-      try {
-        const update = panel.editArguments
-          ? {operation: "save-window-arguments", id, arguments: aliasInput.value}
-          : {operation: "rename-window", id, alias: aliasInput.value};
-        if (!panel.editArguments && (emojiInput.value.trim() !== savedEmoji || draftIcon !== savedIcon)) {
-          update.emoji = emojiInput.value.trim();
-          update.iconImage = draftIcon;
-        }
-        await request("agent-script", update);
-        if (panel.pendingEdit === edit && panel.editing === id && element.isConnected) finishEditing();
-      } catch (error) {
-        if (panel.pendingEdit === edit && panel.editing === id) aliasError.textContent = errorText(error);
-      } finally { submit.disabled = false; }
-    });
-    list.addEventListener("pointerdown", event => {
-      if (event.isPrimary && event.button === 0 && event.target.closest("button")) {
-        beginRowPress(panel, event.pointerId);
-      }
-    });
-    list.addEventListener("keydown", event => {
-      const grip = event.target.closest("[data-order-window]");
-      if (grip && ["ArrowUp", "ArrowDown"].includes(event.key)) {
-        event.preventDefault();
-        event.stopPropagation();
-        const rows = sessions(file);
-        const id = grip.dataset.orderWindow;
-        const after = event.key === "ArrowDown";
-        const target = rows[rows.findIndex(row => row.id === id) + (after ? 1 : -1)];
-        if (target) moveWindow(panel, id, target.id, after);
-        return;
-      }
-      if (event.code === "Space" && !event.repeat && event.target.closest("button")) {
-        beginRowPress(panel, event.code);
-      }
-    });
-    list.addEventListener("dragstart", event => {
-      const grip = event.target.closest("[data-order-window]");
-      if (!grip) return;
-      windowDrag = {panel, id: grip.dataset.orderWindow};
-      event.dataTransfer.effectAllowed = "move";
-      event.dataTransfer.setData("text/plain", windowDrag.id);
-      grip.closest(".script-window-row").classList.add("is-dragging");
-      cancelClose();
-    });
-    function markDrop(event) {
-      if (windowDrag?.panel !== panel) return;
-      const target = event.target.closest("[data-window-record-id]");
-      $(".drop-before, .drop-after", list)?.classList.remove("drop-before", "drop-after");
-      if (!target || target.dataset.windowRecordId === windowDrag.id) return;
-      const {top, height} = target.getBoundingClientRect();
-      const after = event.clientY > top + height / 2;
-      event.preventDefault();
-      target.classList.add(after ? "drop-after" : "drop-before");
-      return {id: target.dataset.windowRecordId, after};
-    }
-    list.addEventListener("dragover", markDrop);
-    list.addEventListener("drop", event => {
-      const target = markDrop(event);
-      if (!target) return;
-      const {id} = windowDrag;
-      windowDrag = null;
-      if (rowPress?.panel === panel) finishRowPress(rowPress);
-      moveWindow(panel, id, target.id, target.after);
-      draw(panel);
-    });
-    list.addEventListener("dragend", () => {
-      if (windowDrag?.panel !== panel) return;
-      windowDrag = null;
-      draw(panel);
-    });
-    list.addEventListener("click", async event => {
-      const history = event.target.closest("[data-history-window]");
-      if (history) {
-        event.stopPropagation();
-        wtHistory.open(history.dataset.historyWindow, history);
-        return;
-      }
-      const inspect = event.target.closest("[data-inspect-window]");
-      if (inspect) {
-        try {
-          const result = await request("agent-script", {operation:"focus-window", id:inspect.dataset.inspectWindow});
-          if (!result.focused) toast(t("agentWindowFlashing"));
-        } catch (error) { toast(errorText(error), true); }
-        return;
-      }
-      const reply = event.target.closest("[data-view-window-reply]");
-      if (reply) {
-        await viewWindowReply(reply.dataset.viewWindowReply);
-        return;
-      }
-      const directory = event.target.closest("[data-window-directory]");
-      if (directory) {
-        const id = directory.closest("[data-window-record-id]").dataset.windowRecordId;
-        try {
-          await request("agent-script", {operation: "open-window-directory", id, directory: directory.dataset.windowDirectory});
-        } catch (error) {
-          toast(errorText(error), true);
-        }
-        return;
-      }
-      const rename = event.target.closest("[data-rename-window]");
-      const argumentsButton = event.target.closest("[data-edit-window-args]");
-      if (rename || argumentsButton) {
-        const row = sessions(file).find(item => item.id === (argumentsButton?.dataset.editWindowArgs || rename?.dataset.renameWindow));
-        if (!row) return;
-        pin(panel);
-        const edit = Symbol();
-        panel.pendingEdit = edit;
-        let value = row.alias || "";
-        if (argumentsButton) {
-          try {
-            value = (await request("agent-script", {operation: "get-window-arguments", id: row.id})).arguments;
-          } catch (error) { toast(errorText(error), true); return; }
-        }
-        if (panel.pendingEdit !== edit || !element.isConnected || !sessions(file).some(item => item.id === row.id)) return;
-        panel.editing = row.id;
-        panel.editArguments = !!argumentsButton;
-        panel.argumentTemplate = argumentsButton && !value.trim() ? WINDOW_ARGUMENT_TEMPLATES[panel.agent] || "" : "";
-        const label = $("[data-i18n]", editor);
-        label.textContent = t(argumentsButton ? "editAgentWindowArguments" : label.dataset.i18n);
-        aliasInput.maxLength = argumentsButton ? 4096 : 80;
-        aliasInput.placeholder = t(argumentsButton ? "agentWindowArgumentsPlaceholder" : aliasInput.dataset.placeholder);
-        aliasInput.value = panel.argumentTemplate || value;
+    return {
+      get pending() { return !!pendingIconUpload; },
+      changes() {
+        const emoji = emojiInput.value.trim();
+        return emoji !== savedEmoji || draftIcon !== savedIcon ? {emoji, iconImage:draftIcon} : {};
+      },
+      reset(row, hidden = false) {
         pendingIconUpload = undefined;
         draftIcon = savedIcon = row.iconImage || "";
         emojiInput.value = savedEmoji = draftIcon ? "" : row.emoji || "";
         updateEmojiSelection();
         setCatalogVisible(false);
-        emojiEditor.classList.toggle("hidden", !!argumentsButton);
-        $(".script-window-args-hint", editor).classList.toggle("hidden", !argumentsButton);
+        emojiEditor.classList.toggle("hidden", hidden);
         aliasError.textContent = "";
-        editor.classList.remove("hidden");
-        place(panel);
-        aliasInput.focus();
-        if (panel.argumentTemplate) {
-          const index = panel.argumentTemplate.indexOf("UUID");
-          aliasInput.setSelectionRange(index, index + 4);
-        } else aliasInput.select();
-        return;
-      }
-      const forget = event.target.closest("[data-forget-window]");
-      if (forget) {
-        const row = sessions(file).find(item => item.id === forget.dataset.forgetWindow);
-        if (!row) return;
-        pin(panel);
-        openAction(t("forgetAgentWindow"), t(row.closed ? "forgetClosedWindowConfirm" : "forgetOpenWindowConfirm", {name: row.alias || row.title}) + (row.messageCount ? "\n" + t("wtKeepMessages") : ""), async () => {
-          await request("agent-script", {operation: "forget-window", id: row.id});
-          windowOrder[panel.key] = (windowOrder[panel.key] || []).filter(id => id !== row.id);
-          try { localStorage.setItem(orderKey(), JSON.stringify(windowOrder)); } catch {}
-          toast(t("agentWindowForgotten"));
-        }, true, "forgetAgentWindow");
-        return;
-      }
-      const terminate = event.target.closest("[data-terminate-window]");
-      if (terminate) {
-        const row = sessions(file).find(item => item.id === terminate.dataset.terminateWindow);
-        if (!row || row.closed) return;
-        pin(panel);
-        openAction(t("closeAgentWindow"), t("closeAgentWindowConfirm", {name: row.alias || row.title}), async () => {
-          await request("agent-script", {operation: "close-window", id: row.id});
-          toast(t("agentWindowCloseRequested"));
-        }, true, "closeAgentWindow");
-        return;
-      }
-      const windowButton = event.target.closest("[data-window-id], [data-open-window]") ||
-        event.target.closest(".script-window-emoji")?.closest(".script-window-row").querySelector("[data-window-id]");
-      if (!windowButton) return;
-      const opening = !!windowButton.dataset.openWindow;
-      const id = windowButton.dataset.openWindow || windowButton.dataset.windowId;
-      const row = sessions(file).find(item => item.id === id);
-      if (!row || !!row.closed !== opening) return;
-      await activateWindow(row, windowButton, event, opening);
-    });
-    return panel;
+      },
+      cancel() {
+        pendingIconUpload = undefined;
+        setCatalogVisible(false);
+      },
+      resize: renderCatalog,
+    };
   }
-
-  window.addEventListener("pointerup", event => releaseRowPress(event.pointerId), true);
-  window.addEventListener("pointercancel", event => releaseRowPress(event.pointerId), true);
-  window.addEventListener("keyup", event => releaseRowPress(event.code), true);
-  window.addEventListener("blur", () => {
-    if (rowPress) finishRowPress(rowPress);
-  });
-
-  function show(control, fixed = false) {
-    cancelClose();
-    if (drag || windowDrag || (!fixed && useBottom(control))) return;
-    const existing = panels.get(scriptWindowKey(control.dataset.id));
-    if (existing) {
-      if (fixed) {
-        if (preview && preview !== existing) hide();
-        pin(existing);
-        raise(existing);
-      } else if (preview && preview !== existing) hide();
-      return existing;
-    }
-    hide();
-    hideTooltip();
-    const parent = control.closest("dialog") || document.body;
-    const bounds = control.getBoundingClientRect();
-    const offset = [...panels.values()].filter(panel => panel.fixed && panel.element.parentElement === parent).length % 5 * 19;
-    const panel = createPanel(control.dataset.id, control.dataset.agent, parent, fixed ?
-      {fixed: true, bottom: useBottom(control), left: Math.max(8, columnEdge(control) - 506 - offset), top: bounds.top - 4 + offset} :
-      {anchor: control});
-    if (!fixed) preview = panel;
-    raise(panel);
-    draw(panel);
-    syncControls();
-    if (fixed) remember();
-    return panel;
-  }
-
-  function scheduleClose() {
-    if (timer) return;
-    timer = setTimeout(() => {
-      timer = null;
-      if (preview && !drag && !windowDrag && !preview.element.contains(document.activeElement) &&
-          !launch(preview.anchor).querySelector(":focus-visible")) hide();
-    }, 180);
-  }
-
-  document.addEventListener("pointerover", event => {
-    if (preview?.element.contains(event.target)) cancelClose();
-    const control = controlFor(event.target);
-    if (control && event.pointerType !== "touch" && !control.disabled) show(control);
-  });
-  document.addEventListener("pointermove", event => {
-    if (!preview || drag || event.pointerType === "touch") return;
-    const source = launch(preview.anchor);
-    if (source.contains(event.target) || preview.element.contains(event.target)) return cancelClose();
-    const row = source.getBoundingClientRect();
-    const panel = preview.element.getBoundingClientRect();
-    if (event.clientX >= panel.right && event.clientX <= row.left &&
-        event.clientY >= row.top && event.clientY <= row.bottom) cancelClose();
-    else scheduleClose();
-  });
-  document.addEventListener("pointerout", event => {
-    if (!preview || drag) return;
-    const source = launch(preview.anchor);
-    if ((source.contains(event.target) || preview.element.contains(event.target)) &&
-        !source.contains(event.relatedTarget) && !preview.element.contains(event.relatedTarget)) scheduleClose();
-  });
-  document.addEventListener("focusin", event => {
-    if (suppressFocus) return;
-    const control = controlFor(event.target);
-    if (control && event.target.matches(":focus-visible") && !control.disabled) show(control);
-    else if (preview && !preview.element.contains(event.target) && !launch(preview.anchor).contains(event.target)) hide();
-  });
-  function closeOutside(event) {
-    if (preview && !preview.element.contains(event.target) && !launch(preview.anchor).contains(event.target)) hide();
-  }
-  document.addEventListener("pointerdown", closeOutside);
-  document.addEventListener("click", event => {
-    const badge = event.target.closest("button.script-window-count");
-    if (!badge) return closeOutside(event);
-    const panel = show(controlFor(badge), true);
-    if (!panel) return;
-    if (event.detail === 0) ($("[data-window-id], [data-open-window]", panel.list) || panel.search).focus();
-    else if (innerWidth > 760 && event.pointerType !== "touch") panel.search.focus({preventScroll: true});
-  });
-  document.addEventListener("close", event => {
-    for (const panel of panels.values()) {
-      if (panel.element.parentElement !== event.target) continue;
-      if (!panel.fixed) close(panel);
-      else {
-        document.body.append(panel.element);
-        place(panel);
-      }
-    }
-  }, true);
-  document.addEventListener("keydown", event => {
-    if (event.key === "Escape" && preview) {
-      event.preventDefault();
-      hide();
-    } else if (event.key === "ArrowDown") {
-      const control = controlFor(event.target);
-      if (!control || !sessions(control.dataset.id).length) return;
-      event.preventDefault();
-      const panel = show(control, true);
-      if (panel) $("[data-window-id], [data-open-window]", panel.list)?.focus();
-    }
-  });
-  document.addEventListener("scroll", event => {
-    if (preview && !preview.element.contains(event.target)) place(preview);
-  }, true);
-  window.addEventListener("resize", () => panels.forEach(panel => {
-    place(panel);
-    panel.resizeEmojiCatalog?.();
-  }));
 
   function applyWindowUpdate(event) {
-    const reset = Array.isArray(event) || event.reset;
-    const changedFiles = new Set(), changedRows = new Set();
-    const oldComposer = activeComposer || pendingComposer?.id;
-    let structural = reset, refreshBadges = reset;
-    if (reset) { index.clear(); streamIcons.clear(); }
+    if (Array.isArray(event) || event.reset) { index.clear(); streamIcons.clear(); }
     for (const [key, image] of Object.entries(event.icons || {})) streamIcons.set(key, image);
-    for (const id of event.removed || []) {
-      const old = index.get(id);
-      if (old) changedFiles.add(scriptWindowKey(old.file));
-      index.delete(id);
-      structural = refreshBadges = true;
-    }
-    for (const patch of Array.isArray(event) ? event : event.updates) {
-      const old = index.get(patch.id);
-      const row = {...old, ...patch};
+    for (const id of event.removed || []) index.delete(id);
+    for (const patch of Array.isArray(event) ? event : event.updates || []) {
+      const row = {...index.get(patch.id), ...patch};
       if ("iconKey" in patch) row.iconImage = streamIcons.get(patch.iconKey) || "";
-      if (!old || old.file !== row.file) {
-        if (old) changedFiles.add(scriptWindowKey(old.file));
-        structural = true;
-      }
-      if (structural || old.closed !== row.closed || hasWindowReply(old) !== hasWindowReply(row)) refreshBadges = true;
-      changedFiles.add(scriptWindowKey(row.file));
-      changedRows.add(row.id);
       index.set(row.id, row);
     }
     const rows = [...index.values()];
     if (!Array.isArray(event)) rows.sort((a, b) => b.started - a.started || b.id.localeCompare(a.id));
-    activeComposer = rows.find(row => row.composing)?.id;
-    if (activeComposer && activeComposer === pendingComposer?.id) pendingComposer = undefined;
-    windows = new Map();
-    for (const session of rows) {
-      const key = scriptWindowKey(session.file);
-      if (!windows.has(key)) windows.set(key, []);
-      windows.get(key).push(session);
-    }
-    taskbarStatus.update(rows);
-    if (document.hidden) { deferredDraw = true; return; }
-    if (refreshBadges) syncControls(reset ? null : changedFiles);
-    const all = reset || oldComposer !== (activeComposer || pendingComposer?.id);
-    for (const panel of panels.values()) {
-      if (all || changedFiles.has(panel.key)) draw(panel, structural || all ? null : changedRows);
-    }
-    wtHistory.sync();
+    terminalDesk.windowsChanged(rows);
+    if (!document.hidden) wtHistory.sync();
   }
 
   document.addEventListener("visibilitychange", () => {
-    updateWorkTimes();
-    if (!document.hidden && deferredDraw) {
-      deferredDraw = false;
-      syncControls();
-      panels.forEach(draw);
-      wtHistory.sync();
-    }
+    if (!document.hidden && state) wtHistory.sync();
   });
-
-  function route() {
-    if (!state?.agentWindows) return;
-    if (restored === state.configPath && panelTab === tab) return;
-    hide();
-    for (const panel of panels.values()) {
-      panel.savedScroll = panel.list.scrollTop;
-      panel.element.remove();
-    }
-    active = drag = windowDrag = rowPress = null;
-    if (restored !== state.configPath) {
-      restored = state.configPath;
-      panelViews.clear();
-      windowOrder = Object.create(null);
-      try {
-        for (const [key, order] of Object.entries(JSON.parse(localStorage.getItem(orderKey()) || "{}"))) {
-          if (Array.isArray(order)) windowOrder[key] = order;
-        }
-      } catch {}
-    }
-    panelTab = tab;
-    panels = panelViews.get(tab) || new Map();
-    if (panelViews.has(tab)) {
-      for (const panel of panels.values()) {
-        document.body.append(panel.element);
-        draw(panel);
-        panel.list.scrollTop = panel.savedScroll;
-      }
-    } else {
-      panelViews.set(tab, panels);
-      let saved;
-      try { saved = JSON.parse(sessionStorage.getItem(storageKey())); } catch {}
-      for (const item of Array.isArray(saved) ? saved : []) {
-        if (typeof item?.file !== "string" || !Number.isFinite(item.left) || !Number.isFinite(item.top) ||
-            panels.has(scriptWindowKey(item.file))) continue;
-        draw(createPanel(item.file, item.agent, document.body,
-          {fixed: true, left: item.left, top: item.top, bottom: !!item.bottom,
-            width: item.width, height: item.height, query: typeof item.query === "string" ? item.query : ""}));
-      }
-    }
-    syncControls();
-  }
 
   function connect() {
     if (!state?.agentWindows) return;
@@ -1691,7 +909,7 @@ function initScriptWindows() {
     };
   }
 
-  return {connect, route, hide, count, syncControls, activateWindow, windowSymbol, rows: () => [...windows.values()].flat()};
+  return {connect, windowSymbol, createAvatarEditor, rows: () => [...index.values()]};
 }
 
 const scriptWindows = initScriptWindows();
@@ -1880,6 +1098,7 @@ async function localize() {
   document.documentElement.lang = language === "zh" ? "zh-CN" : "en";
   taskbarStatus.paint();
   $$("[data-i18n]").forEach(el => setLabel(el, t(el.dataset.i18n)));
+  if (serviceInfo) showServiceInfo(serviceInfo);
   // Chromium clones the selected option, including the old language, into selectedcontent.
   const historyAgent = $("#wt-agent");
   if (historyAgent.selectedIndex === 0 && supportsOptionGraphics(historyAgent)) {
@@ -1898,20 +1117,14 @@ async function localize() {
   $$("[data-placeholder]").forEach(el => { el.placeholder = t(el.dataset.placeholder); });
   $("#search").setAttribute("aria-label", t("search"));
   $("#minimize-terminals").dataset.tooltip = t("minimizeTerminalsPurpose");
-  $("#terminal-policy").dataset.tooltip = t("terminalPolicyPurpose");
   renderTerminalPolicy();
+  $("#project-contact").dataset.tooltip=t("contactAuthorHint");
+  $("#project-author").dataset.tooltip=t("authorProfile");
+  $("#project-email").dataset.tooltip=t("emailAuthorHint");
+  $("#project-version").dataset.tooltip=t("releaseNotes");
   $("#language").value = language;
   $("#help-link").href = language === "en" ? "/help/en" : "/help";
-  $("#project-version").dataset.tooltip = t("releaseNotes");
-  $("#project-author").textContent = `@${AUTHOR}`;
-  $("#project-author").href = `https://github.com/${AUTHOR}`;
-  $("#project-author").dataset.tooltip = t("authorProfile");
-  $("#project-contact").href = `${PROJECT_URL}/issues`;
-  $("#project-contact").dataset.tooltip = t("contactAuthorHint");
-  const email = $("#project-email");
-  setLabel(email, AUTHOR_EMAIL);
-  email.href = `mailto:${AUTHOR_EMAIL}`;
-  email.dataset.tooltip = t("emailAuthorHint");
+  displaySidebar();
 }
 
 async function refresh({includeBrowser = true, signal} = {}) {
@@ -1928,6 +1141,10 @@ async function refresh({includeBrowser = true, signal} = {}) {
 
 function render() {
   if (!state) return;
+  document.body.dataset.page = tab;
+  $("#guide-setting").classList.toggle("hidden", !state.onboarding);
+  $("#term-previous").classList.toggle("hidden", !state.onboarding);
+  $("#system-settings").classList.toggle("hidden",tab!=="settings");
   const minimizeTerminals = $("#minimize-terminals");
   minimizeTerminals.disabled = !state.agentWindows || minimizeTerminals.getAttribute("aria-busy") === "true";
   renderScriptAppButtons();
@@ -1955,6 +1172,7 @@ function render() {
   pending.classList.toggle("hidden", !status.pending);
   const notices = [];
   if (state.unmanagedInbounds) notices.push(t("unmanagedNotice", {count: state.unmanagedInbounds}));
+  if (!state.taskProtection) notices.push(t("error.upgradeRequired"));
   if (status.error) notices.push(t("statusReadError"));
   if (!state.agentProfilePathInput) notices.push(t("agentManagerRestart"));
   if (!state.nodeWorkspace) notices.push(t("nodeManagerRestart"));
@@ -1969,24 +1187,24 @@ function render() {
     if (active) button.setAttribute("aria-current", "page");
     else button.removeAttribute("aria-current");
   });
-  scriptWindows.route();
   wtHistory.route();
-  if (tab === "wtHistory") {
+  terminalDesk.route();
+  if (tab === "wtHistory" || tab === "terminals" || tab==="settings") {
     hideTooltip();
-    scriptWindows.hide();
-    return;
+      return;
   }
+  envFilter();
+  $("#data-backup").classList.toggle("hidden",tab!=="backups"||!state.taskProtection);
   $("#panel-title").textContent = t(tab);
   $("#panel-caption").textContent = t(`${tab}Description`);
   $("#node-filters").classList.toggle("hidden", tab !== "nodes");
   $("#retry-failed").classList.toggle("hidden", tab !== "nodes");
   const environments = tab === "agentEnvironments";
-  const supported = Array.isArray(state.agentEnvironments);
-  $("#agent-scan").classList.toggle("hidden", !environments || !supported);
   $("#agent-register").classList.toggle("hidden", !environments || !state.agentDirectoryPicker);
+  $("#agent-discover").classList.toggle("hidden", !environments || !state.onboarding);
   $("#add").classList.toggle("hidden", tab === "backups" || (environments && !state.agentDirectoryPicker));
   setLabel($("#add"), t(environments ? "newAgentEnvironment" : "addNode"));
-  $("#search").placeholder = t(environments ? "agentEnvironmentSearch" : tab === "nodes" ? "nodeSearch" : "search");
+  $("#search").placeholder = t(environments ? "agentEnvironmentSearch" : tab === "nodes" ? "nodeSearch" : "backupSearch");
   $("#search").setAttribute("aria-label", $("#search").placeholder);
   renderTable();
 }
@@ -2023,16 +1241,98 @@ function probeLatency(probe) {
   return Number.isFinite(probe.latencyMs) && probe.latencyMs >= 0 ? `${probe.latencyMs} ms` : "";
 }
 
-function exitRegion(location) {
-  if (typeof location !== "string" || !location) return "";
+function matchExitRegion(location) {
+  if (typeof location !== "string" || !location) return;
   const text = location.trim().normalize("NFKC").toLowerCase();
-  return FLAG_REGION_NAMES.find(([name]) => text.startsWith(name) && /^(?:$|[\s,/|·])/.test(text.slice(name.length)))?.[1] || "";
+  return FLAG_REGION_NAMES.find(([name]) => text.startsWith(name) && /^(?:$|[\s,/|·])/.test(text.slice(name.length)));
+}
+
+function exitRegion(location) {
+  return matchExitRegion(location)?.[1] || "";
 }
 
 function exitFlag(region, label = "") {
   if (!region) return "";
   const description = label ? ` role="img" aria-label="${escapeHtml(label)}"${tooltipAttributes(label)}` : ' aria-hidden="true"';
   return `<span class="test-exit-flag" data-region="${region}"${description}></span>`;
+}
+
+function addressFlag(region) {
+  return region ? exitFlag(region) : `<span class="unknown-region" role="img" aria-label="${escapeHtml(t("termRegionUnknown"))}">${icon("globe")}</span>`;
+}
+
+function fastestSocksRecord(records) {
+  const observed = [...records.values()].filter(Boolean);
+  const current = observed.filter(record => !testIsStale(record));
+  let best = null;
+  for (const record of current.length ? current : observed) {
+    const probe = record.result?.SOCKS;
+    if (!probe?.ok || !probe.ip) continue;
+    const ms = probeLatency(probe) ? probe.latencyMs : Infinity;
+    if (!best || ms < best.ms || (ms === best.ms && record.at > best.record.at)) best = {record,ms};
+  }
+  return best?.record;
+}
+
+// The legacy location defaults to HTTP, which can have a different exit.
+function socksLocation(result) {
+  const ip = result.SOCKS.ip;
+  return result.locations?.[ip]?.location ||
+    ((!result.HTTP?.ip || result.HTTP.ip === ip) && result.location) || "";
+}
+
+function fastestSocks(records) {
+  const best = fastestSocksRecord(records);
+  if (!best) return {region:headingExitRegion(records)?.code || ""};
+  const probe = best.result.SOCKS;
+  const location = socksLocation(best.result) || [...records.values()]
+    .filter(record => record?.result?.SOCKS?.ok && record.result.SOCKS.ip === probe.ip &&
+      testIsStale(record) === testIsStale(best))
+    .sort((a,b) => b.at - a.at).map(record => socksLocation(record.result)).find(Boolean) || "";
+  const [place, ...carriers] = location.trim().split(/\s{2,}|\s+[/·|]\s+/);
+  const [country,region = ""] = matchExitRegion(place) || [];
+  // The compact session row has a flag for the country. Preserve multi-word city names.
+  const area = country ? place.normalize("NFKC").slice(country.length).replace(/^[\s,/|·]+/, "") : place;
+  const city = /^(?:\p{Script=Han}+\s+)+\p{Script=Han}+$/u.test(area) ? area.split(/\s+/).at(-1) : area;
+  return {region, place, city, carrier:carriers.join(" "), latency:probeLatency(probe),
+    stale:testIsStale(best)};
+}
+
+function nodeNetwork(node) {
+  if (!node) return {};
+  const key = node.addressKey || node.host;
+  const ids = new Set(state.nodes.filter(item => (item.addressKey || item.host) === key).map(item => item.id));
+  return fastestSocks(state.entries.filter(entry => ids.has(entry.nodeId)).map(entry => readTestResult(entry.id)));
+}
+
+function nodeMetrics(info, place = info?.place) {
+  if (!info || !(place || info.latency || info.carrier)) return "";
+  const pieces = [
+    info.stale && `<span class="metric-old">${t("previousTest")}</span>`,
+    info.latency && `<span class="metric-latency">${escapeHtml(info.latency)}</span>`,
+    place && `<span class="metric-place">${escapeHtml(place)}</span>`,
+    info.carrier && `<span class="metric-carrier">${escapeHtml(info.carrier)}</span>`,
+  ];
+  return `<span class="node-metrics${info.stale ? " stale" : ""}">${pieces.filter(Boolean).join("")}</span>`;
+}
+
+function nodeAddressHtml(node, address) {
+  const info = nodeNetwork(node);
+  return addressFlag(info.region) + escapeHtml(address) + nodeMetrics(info);
+}
+
+function markNodeAddress(element, node) {
+  const text = element.textContent;
+  const at = text.indexOf(node.host);
+  if (at < 0) return;
+  const host = text.slice(at).startsWith(nodeAddress(node)) ? nodeAddress(node) : node.host;
+  element.innerHTML = escapeHtml(text.slice(0, at)) + nodeAddressHtml(node,host) + escapeHtml(text.slice(at + host.length));
+  $$(".test-exit-flag", element).forEach(positionExitFlag);
+}
+
+function showNodeAddress(element, node) {
+  element.textContent = node.host;
+  markNodeAddress(element, node);
 }
 
 function positionExitFlag(flag) {
@@ -2054,7 +1354,7 @@ function headingExitRegion(records) {
       if (!probe?.ip) continue;
       if (!probe.ok || (ip && probe.ip !== ip)) return null;
       ip = probe.ip;
-      const country = exitRegion(result.locations?.[ip]?.location || result.location);
+      const country = exitRegion(result.locations?.[ip]?.location || ((!result.HTTP?.ip || result.HTTP.ip === ip) && result.location));
       if (country && code && country !== code) return null;
       if (country) code = country;
     }
@@ -2148,38 +1448,13 @@ function nodeScriptPairs() {
   return byEntry;
 }
 
-function renderEntryRows(node, entry, variants, pairs, allocation, record, identity) {
-  const origin = variants > 1 ? `<small>${escapeHtml(nodeAddress(node))}</small>` : "";
-  const allocate = portAllocation(node, entry, allocation);
-  const ports = `<td class="entry-endpoints" rowspan="${Math.max(1, pairs.length)}" data-column="${escapeHtml(t("localAddressColumn"))}">${origin}${entry ? entryPorts(entry, record) : ""}${allocate}</td>`;
-  const add = entry?.kind === "terminal" && state.agentProfilePathInput
-    ? button("entry-agent", entry.id, "generateAgentScript", {iconOnly: true}) : "";
-  return (pairs.length ? pairs : [null]).map((pair, index) => {
-    const first = index === 0;
-    const environment = pair?.environment;
-    let label = "";
-    if (environment) {
-      const directory = environmentDirectory(environment);
-      label = `<div class="entry-environment">${environmentLink(environment)}<small class="environment-path"${tooltipAttributes(directory)}>${escapeHtml(directory)}</small></div>`;
-    } else if (entry?.kind === "terminal") {
-      label = `<small>${t(pair ? "scriptEnvironmentUnknown" : "noLinkedAgentEnvironments")}</small>`;
-    }
-    let file = "";
-    if (pair) {
-      const status = pair.script?.status;
-      const missing = status === "fileMissing";
-      const warning = status && status !== "ready" ? `<small class="warn">${t("environmentScript." + status)}</small>` : "";
-      const launcher = scriptRecord(pair.path, {stem: entry.launcherStem,
-        agent: environment?.agent || entry.agentScriptAgents?.[pair.path], missing,
-        removable: pair.listed && !missing && state.agentScriptDelete});
-      file = `<div class="pair-file script-name">${launcher}${warning}</div>`;
-    }
-    const control = first ? add : "";
-    return `<tr class="${first && identity ? "node-row " : ""}${first && entry ? "node-entry " : ""}${pair ? "script-pair" : ""}">
-      ${first ? identity + ports : ""}
-      <td class="entry-environments" data-column="${escapeHtml(t("linkedAgentEnvironments"))}">${label}</td>
-      <td class="entry-files" data-column="${escapeHtml(t("agentLauncherColumn"))}">${control || file ? `<div class="entry-launchers">${control}${file}</div>` : ""}</td></tr>`;
-  }).join("");
+function renderEntryRows(node, entry, variants, allocation, record, identity) {
+  const origin = variants.total > 1 ? `<small>${nodeAddressHtml(node,nodeAddress(node))}</small>` : "";
+  const ports = entry ? entryPorts(entry,record) : "";
+  return `<tr class="${identity ? "node-row " : ""}${entry ? "node-entry" : ""}">${identity}
+    <td class="entry-endpoints" data-column="${escapeHtml(t("localAddressColumn"))}">${origin}${ports}${portAllocation(node,entry,allocation)}</td>
+    ${variants.first ? '<td class="node-usage" rowspan="'+variants.count+'">'+usageMarkup("node:"+node.id,variants.ready)+'</td>' : ""}
+  </tr>`;
 }
 
 function testTime(record, full = false) {
@@ -2223,7 +1498,7 @@ function renderLastTest(entries, records) {
   return `<time class="node-test-time${stale ? " stale" : ""}" datetime="${new Date(latest.at).toISOString()}"${tooltipAttributes(detail, true)}>${icon("clock")}<span>${escapeHtml(testAgeLabel(latest.at))}</span></time>`;
 }
 
-function renderTest(entry, record, showPort, headingRegion) {
+function renderTest(entry, record, showPort) {
   if (!record) return "";
   const {result, error} = record;
   const port = showPort ? `<span class="test-exit-source">SOCKS5 ${escapeHtml(entry.socksPort)}</span>` : "";
@@ -2250,7 +1525,7 @@ function renderTest(entry, record, showPort, headingRegion) {
       : `<span class="warn"${tooltipAttributes(geo?.error, true)}>${t("locationFailed")}</span>`;
     const tone = probes.every(probe => probe.item.ok) ? "good" : "bad";
     const region = exitRegion(locationName);
-    const flag = region === headingRegion?.code && stale === headingRegion.stale ? "" : exitFlag(region);
+    const flag = addressFlag(region);
     return `<div class="test-exit">${port}${source}${previous}<span class="test-exit-address ${tone}">${t("actualIp")} ${flag}<code>${escapeHtml(ip)}</code></span> · ${location}</div>`;
   }).join("");
   const failure = error ? errorText(error) : Object.values(result || {}).find(item => item?.error)?.error;
@@ -2291,11 +1566,14 @@ function nodeHeading(address, node, entries, records, number, region, sortable) 
   const regionLabel = region ? t("observedExitRegion", {
     region: new Intl.DisplayNames([locale], {type: "region"}).of(region.code),
   }) : "";
-  const flag = region ? exitFlag(region.code, region.stale ? `${t("previousTest")} · ${regionLabel}` : regionLabel) : "";
+  const info = fastestSocks(records);
+  const flag = region && region.code === info.region
+    ? exitFlag(region.code, region.stale ? `${t("previousTest")} · ${regionLabel}` : regionLabel)
+    : addressFlag(info.region);
   const status = !node ? "" : activeNodeTests.has(node.id)
     ? `<span class="node-test-pending" role="status">${t("testing")}</span>`
     : renderLastTest(entries, records);
-  return `<div class="node-heading"><div class="node-heading-main">${badge}<div class="node-address-line">${flag}<span class="${number ? "address" : "node-variant-address"}"${tooltipAttributes(address, true)}>${escapeHtml(address)}</span>${node ? renderNodeControls(node, entries) : ""}</div></div>${status}</div>`;
+  return `<div class="node-heading"><div class="node-heading-main">${badge}<div class="node-address-line">${flag}<span class="${number ? "address" : "node-variant-address"}"${tooltipAttributes(address, true)}>${escapeHtml(address)}</span>${node ? renderNodeControls(node, entries) : ""}</div></div>${status}${number && info.latency ? nodeMetrics({latency:info.latency,stale:info.stale}) : ""}</div>`;
 }
 
 function linkifyNodeNote(note) {
@@ -2362,7 +1640,6 @@ function orderedNodeVariants() {
 
 function nodeGroups() {
   const groups = orderedNodeVariants();
-  const pairs = nodeScriptPairs();
   return Array.from(groups, ([host, variants], index) => {
     const entries = variants.flatMap(({entries}) => entries);
     const records = new Map(entries.map(entry => [entry.id, readTestResult(entry.id)]));
@@ -2373,13 +1650,13 @@ function nodeGroups() {
     const regions = new Set([...records.values()].flatMap(record => [
       record?.result?.location, ...Object.values(record?.result?.locations || {}).map(item => item?.location),
     ]).map(exitRegion).filter(Boolean));
-    return {host, variants, number: groups.size - index, entries, pairs, records, entryStatuses, status, regions};
+    return {host, variants, number: groups.size - index, entries, records, entryStatuses, status, regions};
   });
 }
 
 function matchingNodeGroups(groups, query) {
   const words = query ? query.split(/\s+/) : [];
-  return groups.filter(({host, variants, pairs, records, status, regions}) => {
+  return groups.filter(({host, variants, records, status, regions}) => {
     if (nodeFilters.region && !regions.has(nodeFilters.region)) return false;
     if (nodeFilters.status && status !== nodeFilters.status) return false;
     if (!words.length) return true;
@@ -2388,10 +1665,6 @@ function matchingNodeGroups(groups, query) {
       for (const entry of entries) {
         const bind = entry.localHost || "127.0.0.1";
         terms.push(hostPort(bind, entry.socksPort), "SOCKS5");
-        for (const {path, environment} of pairs.get(entry.id)) {
-          terms.push(path);
-          if (environment) terms.push(environmentName(environment), environmentDirectory(environment));
-        }
         if (entry.httpPort) terms.push(hostPort(bind, entry.httpPort), "HTTP");
         terms.push(...testSearchTerms(records.get(entry.id)));
       }
@@ -2450,7 +1723,7 @@ function renderNodeFilters(groups, visible) {
 }
 
 function nodeRows(groups) {
-  return groups.map(({host, variants, number, entries, pairs, records}) => {
+  return groups.map(({host, variants, number, entries, records}) => {
     const rows = variants.flatMap(({node, entries}) => {
       if (!entries.length) return [{node, entry: null, allocation: "pair"}];
       const hasTerminal = entries.some(entry => entry.kind === "terminal");
@@ -2459,11 +1732,16 @@ function nodeRows(groups) {
         node, entry, allocation: hasTerminal ? "" : canReuseSocks(entry) ? "http" : !canReuse && index === 0 ? "pair" : "",
       }));
     });
-    const rowCount = rows.reduce((total, {entry}) => total + (pairs.get(entry?.id)?.length || 1), 0);
+    const rowCount = rows.length;
     const oneNode = variants.length === 1 ? variants[0].node : null;
     const region = headingExitRegion(records);
-    const results = list => `<div aria-live="polite" class="node-tests">${list.map(entry =>
-      renderTest(entry, records.get(entry.id), list.length > 1, region)).join("")}</div>`;
+    const best = fastestSocksRecord(records);
+    // Keep individual pass/fail indicators on the ports. Show one exit summary per host.
+    const results = list => {
+      const visible = best ? list.filter(entry => records.get(entry.id) === best) : list;
+      return `<div aria-live="polite" class="node-tests">${visible.map(entry =>
+        renderTest(entry, records.get(entry.id), entries.length > 1)).join("")}</div>`;
+    };
     const identity = `<th class="node-identity" rowspan="${rowCount}" scope="rowgroup">
       ${nodeHeading(host, oneNode, entries, records, String(number).padStart(2, "0"), region, groups.length > 1)}
       ${oneNode ? results(entries) + renderNodeNote(oneNode) : variants.map(({node, entries}) => `<div class="node-variant">
@@ -2473,33 +1751,37 @@ function nodeRows(groups) {
       </div>`).join("")}
     </th>`;
     return `<tbody class="node-group" data-node-host="${escapeHtml(host)}">${rows.map(({node, entry, allocation}, i) =>
-      renderEntryRows(node, entry, variants.length, pairs.get(entry?.id) || [], allocation, records.get(entry?.id), i === 0 ? identity : "")).join("")}</tbody>`;
+      renderEntryRows(node, entry, {
+        total:variants.length, first:i === 0 || rows[i-1].node.id !== node.id,
+        count:rows.filter(r=>r.node.id===node.id).length,
+        ready:rows.some(r=>r.node.id===node.id && r.entry?.launchKey)
+      }, allocation, records.get(entry?.id), i === 0 ? identity : "")).join("")}</tbody>`;
   });
 }
 
 function renderTable() {
   if (tab === "wtHistory") return;
   hideTooltip();
-  scriptWindows.hide();
   const orderActions = $("#node-order-actions");
   if (orderActions.matches(":popover-open")) orderActions.hidePopover();
   const query = $("#search").value.trim().toLowerCase();
   let headers, rows;
   if (tab === "nodes") {
-    headers = ["remoteNode", "localAddressColumn", "linkedAgentEnvironments", "agentLauncherColumn"];
+    headers = ["remoteNode", "localAddressColumn","usageColumn"];
     const groups = nodeGroups();
     const visible = matchingNodeGroups(groups, query);
     renderNodeFilters(groups, visible);
     rows = nodeRows(visible);
   } else if (tab === "agentEnvironments") {
-    headers = ["agentEnvironment", "environmentDirectory", "environmentScripts", "actions"];
+    headers = ["agentEnvironment", "environmentDirectory","usageColumn", "actions"];
     rows = environmentRows(query);
   } else {
-    const backups = state.backups.filter(b => `${b.id} ${b.label}`.includes(query));
+    const backups = filterBackups(query);
     headers = ["backupTime", "backupAction", "backupId", "actions"];
-    rows = backups.map(backup => `<tr><td>${escapeHtml(backup.created.split(".")[0].replace("T", " "))}</td><td>${t(`operation.${backup.label}`)}</td><td class="script-name">${escapeHtml(backup.id)}</td><td><div class="actions">${button("restore", backup.id, "restore")}</div></td></tr>`);
+    rows = backups.slice(0,backupLimit).map(backup => `<tr><td>${escapeHtml(backup.created.split(".")[0].replace("T", " "))}</td><td>${t(`operation.${backup.label}`)}</td><td class="script-name">${escapeHtml(backup.id)}</td><td><div class="actions">${button("restore", backup.id, "restore")}</div></td></tr>`);
   }
-  $("#result-count").textContent = t("resultCount", {count: rows.length});
+  $("#result-count").textContent = t("resultCount", {count: tab==="backups"?filterBackups(query).length:rows.length});
+  if(tab!=="backups") $("#backup-more").classList.add("hidden");
   const groups = tab === "nodes";
   const body = groups ? rows.join("") : `<tbody>${rows.join("")}</tbody>`;
   const empty = tab === "agentEnvironments" && !state.agentEnvironments ? "agentEnvironmentRestart" :
@@ -2507,7 +1789,7 @@ function renderTable() {
   const table = $("#table-container");
   table.innerHTML = rows.length ? `<table class="${groups ? "node-table" : tab === "agentEnvironments" ? "environment-table" : ""}"><thead><tr>${headers.map(h => `<th scope="col">${t(h)}</th>`).join("")}</tr></thead>${body}</table>` : `<div class="empty">${t(empty)}</div>`;
   $$(".test-exit-flag", table).forEach(positionExitFlag);
-  scriptWindows.syncControls();
+  updateUsage();
 }
 
 function initNodeOrdering() {
@@ -2686,58 +1968,21 @@ function scriptAbsolutePath(path) {
   return /^[a-z]:[\\/]|^[\\/]/i.test(path) ? path : directory + path.replace(/[\\/]/g, directory.at(-1));
 }
 
-function scriptRecord(path, {missing = false, stem, agent, removable = false} = {}) {
-  const name = path.split(/[\\/]/).at(-1);
-  const params = {name};
-  const displayName = stem && name.toLowerCase().startsWith(`${stem.toLowerCase()}-`)
-    ? `<span class="script-stem">${escapeHtml(name.slice(0, stem.length))}</span><span class="script-suffix">${escapeHtml(name.slice(stem.length))}</span>`
-    : escapeHtml(name);
-  const terminal = applicationIcon(state.scriptAppIcons?.terminal) || icon("terminal");
-  const tracked = state.agentWindows && !missing;
-  const count = tracked ? scriptWindows.count(path) : 0;
-  const badge = tracked ? `<button type="button" class="script-window-count" aria-label="${escapeHtml(t("showScriptWindows", {count}))}" aria-expanded="false" aria-pressed="false"${count ? "" : " hidden"}>${count || ""}</button>` : "";
-  return `<div class="script-record">
-    <div class="script-launch">
-    <button type="button" class="record-link script-link" data-action="script-run" data-id="${escapeHtml(path)}"
-      aria-label="${escapeHtml(scriptRunLabel(path, count))}"${tooltipAttributes(scriptAbsolutePath(path))}${tracked ? ` data-terminal-script data-agent="${escapeHtml(agent)}" aria-expanded="false"` : ""}${missing ? " disabled" : ""}><span class="script-icon" aria-hidden="true">${terminal}${agentLogo(agent)}</span><span class="script-filename">${displayName}</span></button>${badge}
-    </div>
-    <span class="script-controls">
-      ${button("script-edit", path, "editScriptNamed", {iconOnly: true, params, disabled: missing, image: state.scriptEditorIcon})}
-      ${button("script-folder", path, "openScriptFolderNamed", {iconOnly: true, params})}
-      ${removable ? button("script-delete", path, "deleteScriptNamed", {iconOnly: true, danger: true, params}) : ""}
-    </span>
-  </div>`;
-}
-
-function environmentScriptCounts(scripts) {
-  const addresses = new Set(scripts.map(item => item.target.host).filter(Boolean));
-  const ips = [...addresses].filter(address => address.includes(":") || /^\d+(?:\.\d+){3}$/.test(address)).length;
-  const domains = addresses.size - ips;
-  const parts = [];
-  if (ips) parts.push(t(ips === 1 ? "environmentIpOne" : "environmentIpCount", {count: ips}));
-  if (domains) parts.push(t(domains === 1 ? "environmentDomainOne" : "environmentDomainCount", {count: domains}));
-  parts.push(t(scripts.length === 1 ? "environmentBatOne" : "environmentBatCount", {count: scripts.length}));
-  return parts.join(" · ");
-}
-
 function environmentRows(query) {
   return (state.agentEnvironments || []).filter(environment => {
+    if($("#env-vendor").value && $("#env-vendor").value!==environment.agent)return false;
     const terms = [environmentName(environment), AGENT_NAMES[environment.agent], environmentDirectory(environment), environment.note];
-    for (const script of environment.scripts) terms.push(script.target.host, script.file);
     return terms.join(" ").toLowerCase().includes(query);
   }).map(environment => {
-    const {id, agent, home, available, scripts, note} = environment;
+    const {id, agent, home, available, note} = environment;
     const directoryExists = environment.directoryExists ?? (home ? available : null);
-    const counts = environmentScriptCounts(scripts);
-    const generate = available ? button("env-generate", id, "environmentGenerateBat") : "";
     const remove = home ? button("env-remove", id, "removeEnvironmentRecord", {danger: true}) : "";
     const noteAction = state.agentEnvironmentNotes ? button("env-note", id, note ? "editNodeNote" : "addNodeNote", {iconOnly: true}) : "";
     return `<tr class="environment-row">
       <td><div class="environment-heading">${environmentLink(environment)}${noteAction}</div><small>${AGENT_NAMES[agent]}</small>${note ? `<div class="environment-note">${escapeHtml(note)}</div>` : ""}</td>
-      <td><span class="script-name">${escapeHtml(environmentDirectory(environment))}</span>${directoryExists === false ? `<small class="warn">${t("environmentFolderMissing")}</small>` : ""}</td>
-      <td><span>${counts}</span></td>
+      <td><span class="script-name env-path" tabindex="0"${tooltipAttributes(environmentDirectory(environment))}>${escapeHtml(environmentDirectory(environment))}</span>${directoryExists === false ? '<small class="warn">'+t("environmentFolderMissing")+'</small>'+(home?button("env-locate",id,"relocate"):"") : ""}</td>
+      <td>${usageMarkup("env:"+id,available)}</td>
       <td><div class="row-actions environment-actions">
-        ${generate}${button("env-scripts", id, "viewEnvironmentScripts")}
         ${button("env-edit", id, "renameEnvironment")}${remove}
       </div></td>
     </tr>`;
@@ -2828,75 +2073,6 @@ async function selectEnvironmentSource(mode) {
   } catch (error) { $("#register-environment-error").textContent = errorText(error); }
 }
 
-function targetAddress(target) {
-  const socks = hostPort(target.localHost, target.socksPort);
-  const http = hostPort(target.localHost, target.httpPort);
-  return `SOCKS5 ${socks} · HTTP ${http}`;
-}
-
-function environmentTarget(element, environment) {
-  element.textContent = `${environmentName(environment)} · ${environmentDirectory(environment)}`;
-}
-
-function openEnvironmentScripts(environment) {
-  environmentTarget($("#environment-scripts-target"), environment);
-  $("#environment-open-scripts").classList.toggle("hidden", !environment.scripts.some(script => script.file.startsWith("startWtByProxyBat/")));
-  $("#environment-script-list").innerHTML = environment.scripts.length ? environment.scripts.map(script => `
-    <article class="environment-script">
-      <div class="environment-script-head"><strong class="address">${escapeHtml(script.target.host || t("agentUnknownTarget"))}</strong>
-      <span class="${script.status === "ready" ? "good" : "warn"}">${t(`environmentScript.${script.status}`)}</span></div>
-      <code>${escapeHtml(targetAddress(script.target))}</code>
-      <div class="script-name">${scriptRecord(script.file, {agent: environment.agent, missing: script.status === "fileMissing"})}</div>
-    </article>`).join("") : `<p class="form-note">${t("noEnvironmentScripts")}</p>`;
-  $("#environment-scripts-dialog").showModal();
-}
-
-function openEnvironmentGenerate(environment) {
-  const form = $("#environment-generate-form");
-  form.reset();
-  form.elements.id.value = environment.id;
-  environmentTarget($("#environment-generate-target"), environment);
-  const linked = new Set(environment.scripts.filter(script => script.status === "ready").map(script => script.entryId));
-  const entries = state.entries.filter(entry => entry.kind === "terminal");
-  $("#environment-target-list").innerHTML = entries.length ? entries.map(entry => {
-    const node = state.nodes.find(item => item.id === entry.nodeId);
-    return `<label class="environment-target-option"><input type="checkbox" name="entryIds" value="${escapeHtml(entry.id)}">
-      <span><strong class="address">${escapeHtml(node.host)}</strong>${linked.has(entry.id) ? ` <small class="good">${t("environmentHasScript")}</small>` : ""}
-      <code>${escapeHtml(targetAddress(entry))}</code>${node.note ? `<small>${linkifyNodeNote(node.note)}</small>` : ""}</span></label>`;
-  }).join("") : `<p class="form-note">${t("noTerminalTargets")}</p>`;
-  updateEnvironmentPreview();
-  $("#environment-generate-dialog").showModal();
-}
-
-function environmentGenerationPayload(form, operation) {
-  const data = new FormData(form);
-  return {operation, id: data.get("id"), entryIds: data.getAll("entryIds")};
-}
-
-async function updateEnvironmentPreview() {
-  const current = ++environmentPreview;
-  const form = $("#environment-generate-form");
-  const submit = $('button[type="submit"]', form);
-  const payload = environmentGenerationPayload(form, "preview");
-  const preview = $("#environment-preview");
-  preview.replaceChildren();
-  $("#environment-generate-error").textContent = "";
-  submit.disabled = true;
-  if (!payload.entryIds.length) return;
-  preview.textContent = t("loading");
-  try {
-    const result = await request("agent-environment", payload);
-    if (current !== environmentPreview) return;
-    preview.innerHTML = `<p class="form-note">${t("agentScriptPreview")}</p><ul class="launcher-files">${result.files.map(file =>
-      `<li class="script-name">${icon("file")}<span>${escapeHtml(file.filename)}</span></li>`).join("")}</ul>`;
-    submit.disabled = false;
-  } catch (error) {
-    if (current !== environmentPreview) return;
-    preview.replaceChildren();
-    $("#environment-generate-error").textContent = errorText(error);
-  }
-}
-
 function showField(selector, visible) {
   const field = $(selector);
   field.classList.toggle("hidden", !visible);
@@ -2931,7 +2107,7 @@ function openEntry(id, protocol) {
   const form = $("#entry-form");
   form.reset();
   form.elements.nodeId.value = node.id;
-  $("#entry-target-address").textContent = node.host;
+  showNodeAddress($("#entry-target-address"), node);
   const variant = $("#entry-target-variant");
   variant.textContent = t("entryTargetVariant", {port: node.port, id: node.id});
   variant.classList.toggle("hidden", !state.nodes.some(item => item.id !== node.id && item.addressKey === node.addressKey));
@@ -2941,7 +2117,6 @@ function openEntry(id, protocol) {
   form.elements.httpPort.value = entry.httpPort ?? "";
   showField("#entry-socks-field", protocol === "socks");
   showField("#entry-http-field", protocol === "http");
-  $("#entry-script-hint").classList.toggle("hidden", !Object.keys(entry.agentScripts || {}).length);
   const remove = $("#entry-delete");
   remove.classList.toggle("hidden", node.entries.length < 2);
   remove.dataset.id = id;
@@ -2964,37 +2139,97 @@ function openAction(title, description, handler, danger = false, confirmLabel = 
 }
 
 function renderTerminalPolicy() {
-  const control = $("#terminal-policy");
-  const needsRepair = !!terminalPolicy?.confirmation;
-  control.classList.toggle("policy-warning", needsRepair || !!terminalPolicy?.blocked);
-  setLabel(control, t(needsRepair ? "terminalPolicyRepairAvailable" :
-    terminalPolicy?.blocked ? "terminalPolicyBlocked" : "repairTerminalPolicy"));
+  const sidebar = $("#terminal-policy"), button = $("#check-policy"), badge = $("#policy-status");
+  const blocked = !!terminalPolicy?.blocked;
+  const action = blocked ? (terminalPolicy.confirmation ? "terminalPolicyRepairAvailable" : "policyGuidance")
+    : policyUnavailable ? "policyRetry" : "repairTerminalPolicy";
+  badge.dataset.state = blocked || policyUnavailable ? "warning" : terminalPolicy ? "ok" : "checking";
+  badge.dataset.icon = {warning:"alert", ok:"check", checking:"clock"}[badge.dataset.state];
+  setLabel(badge, t(blocked ? "policyLimited" : terminalPolicy ? "policyOK" :
+    policyUnavailable ? "policyUnavailable" : "policyChecking"));
+  sidebar.classList.toggle("hidden", !blocked);
+  sidebar.classList.toggle("policy-warning", blocked);
+  sidebar.dataset.tooltip = [t("terminalPolicyBlocked"), t(action), t("terminalPolicyPurpose")].join(" · ");
+  button.dataset.tooltip = t("terminalPolicyPurpose");
+  setLabel(button, t(action));
 }
 
 async function refreshTerminalPolicy() {
-  terminalPolicy = await request("terminal-script-policy", {});
-  renderTerminalPolicy();
-  return terminalPolicy;
+  const check = ++policyCheck;
+  try {
+    const status = await request("terminal-script-policy", {});
+    if (check === policyCheck) {
+      terminalPolicy = status;
+      policyUnavailable = false;
+    }
+    return status;
+  } catch (error) {
+    if (check === policyCheck) {
+      terminalPolicy = null;
+      policyUnavailable = true;
+    }
+    throw error;
+  } finally {
+    if (check === policyCheck) renderTerminalPolicy();
+  }
 }
 
-async function openTerminalPolicyRepair() {
-  const status = await withBusy(refreshTerminalPolicy);
-  const lines = [t("terminalPolicyPurpose"), t("terminalPolicyStatus", status)];
-  if (status.groupManaged && status.blocked) lines.push(t("terminalPolicyManaged"));
-  else if (status.policy === "AllSigned") lines.push(t("terminalPolicyNeedsSignature"));
-  else if (!status.confirmation) lines.push(t("terminalPolicyNoChanges"));
-  if (status.changePolicy) lines.push(t("terminalPolicyChange"));
-  if (status.unblock.length) {
-    lines.push(t("terminalPolicyUnblock", {files: status.unblock.join(", ")}));
+function policyReport(status) {
+  const {blocked, groupManaged, policy, changePolicy, unblock, account} = status;
+  const signed = policy === "AllSigned";
+  const reason = !blocked ? "policyClear" : signed ? "policySigned" :
+    policy === "Restricted" ? "policyRestricted" : "policyDownload";
+  const impact = [];
+  if (changePolicy) impact.push(t("terminalPolicyChange", {account}));
+  if (unblock.length) impact.push(t("terminalPolicyUnblock"));
+  const repairable = blocked && !groupManaged && !signed && !!status.confirmation && impact.length > 0;
+  const next = !blocked ? "policyTroubleshoot" : groupManaged ? "terminalPolicyManaged" :
+    signed ? "terminalPolicyNeedsSignature" : repairable ? "policyTrust" : "terminalPolicyNoChanges";
+  const changes = repairable ? `
+    <h3>${escapeHtml(t("policyImpact"))}</h3>
+    ${impact.map(line => `<p>${escapeHtml(line)}</p>`).join("")}
+    ${unblock.length ? `<ul>${unblock.map(file => `<li><code>${escapeHtml(file)}</code></li>`).join("")}</ul>` : ""}` : "";
+  const details = `<div class="policy-report" data-state="${blocked ? "warning" : "ok"}">
+    <p class="policy-result">${icon(blocked ? "alert" : "check")}<span>${escapeHtml(t(reason))}</span></p>
+    ${changes}
+    <p>${escapeHtml(t(next))}</p>
+    <details><summary>${escapeHtml(t("policyDetails"))}</summary>
+      <dl><dt>${escapeHtml(t("policyAccount"))}</dt><dd>${escapeHtml(account)}</dd>
+      <dt>${escapeHtml(t("policyRule"))}</dt><dd>${escapeHtml(policy)}</dd></dl>
+    </details>
+  </div>`;
+  return {repairable, details};
+}
+
+async function checkPolicy() {
+  let status;
+  try {
+    status = await withBusy(refreshTerminalPolicy);
+  } catch (error) {
+    const info = error.code && error.code !== "internal_error" ? errorText(error) : error.detail;
+    openAction(t("policyUnavailable"), [t("policyCheckFailed"), info].filter(Boolean).join("\n\n"), null);
+    return;
   }
-  const repair = status.confirmation ? async () => {
-    await request("terminal-script-policy", {confirm: status.confirmation});
-    const verified = await refreshTerminalPolicy();
-    if (verified.blocked) throw Object.assign(new Error(), {code: "terminal_policy_repair_incomplete"});
-    toast(t("terminalPolicyRepaired"));
-  } : null;
-  openAction(t(status.confirmation ? "terminalPolicyRepairAvailable" : "repairTerminalPolicy"),
-    lines.join("\n\n"), repair, false, "confirmTerminalPolicyRepair");
+  const {repairable, details} = policyReport(status);
+  const repair = async () => {
+    try {
+      await request("terminal-script-policy", {confirm: status.confirmation});
+      const verified = await refreshTerminalPolicy();
+      if (verified.blocked) throw Object.assign(new Error(), {code: "terminal_policy_repair_incomplete"});
+      toast(t("terminalPolicyRepaired"));
+    } catch (error) {
+      // A changed policy or a partial repair invalidates the old confirmation.
+      actionHandler = null;
+      $("#action-confirm").classList.add("hidden");
+      setLabel($("#action-cancel"), t("close"));
+      $("#action-title").textContent = t("policyReviewAgain");
+      $("#action-detail").textContent = t("policyRetryHint");
+      throw error;
+    }
+  };
+  const title = !status.blocked ? "policyPassTitle" : repairable ? "policyFixTitle" : "policyAdminTitle";
+  openAction(t(title), "", repairable ? repair : null, false, "confirmTerminalPolicyRepair");
+  $("#action-detail").innerHTML = details;
 }
 
 function browserAssociations(associations, compact = false) {
@@ -3018,6 +2253,7 @@ function renderBrowserStatus() {
   const summary = !operation ? (active ? "browserActiveUnconfirmed" : "browserStatusUnknown") :
     active === 2 ? "browserActive" : active ? "browserPartlyActive" :
     status.restored ? "browserMatchesPrevious" : "browserInactive";
+  $("#browser-alert").classList.toggle("hidden", !active);
   $(".browser-tools").dataset.browserState = active === 2 ? "active" : active ? "partial" : "inactive";
   const marks = new Map();
   if (status) {
@@ -3084,7 +2320,7 @@ async function handleBrowserAction(operation) {
   }
 }
 
-async function saved(action, payload) {
+async function saved(action, payload, quiet = false) {
   if (action !== "save-note" && !state.agentLaunchersOnly) {
     const error = new Error("agent_launchers_restart");
     error.code = "agent_launchers_restart";
@@ -3099,13 +2335,13 @@ async function saved(action, payload) {
         node.note = result.note.text;
         state.revision = result.revision;
         state.backups = [result.backupRecord, ...state.backups]
-          .sort((first, second) => second.created.localeCompare(first.created)).slice(0, 30);
+          .sort((first, second) => second.created.localeCompare(first.created));
         renderTable();
       } else if (state.revision !== result.revision) {
         await refresh({includeBrowser: false});
       }
     }
-    toast(t(result.backup ? "noteSaved" : "noteUnchanged"));
+    if (!quiet) toast(t(result.backup ? "noteSaved" : "noteUnchanged"));
     return;
   }
   await refresh();
@@ -3126,7 +2362,7 @@ function openNoteEditor(record, kind, target, path = "") {
   form.elements.note.focus();
 }
 
-async function saveEnvironmentNote(payload) {
+async function saveEnvironmentNote(payload, quiet = false) {
   const revision = state.revision;
   const result = await request("agent-environment", {operation: "save-note", ...payload});
   if (result.changed) {
@@ -3139,41 +2375,18 @@ async function saveEnvironmentNote(payload) {
       await refresh({includeBrowser: false});
     }
   }
-  toast(t(result.changed ? "noteSaved" : "noteUnchanged"));
+  if (!quiet) toast(t(result.changed ? "noteSaved" : "noteUnchanged"));
 }
 
 async function handleTableAction(action, id) {
-  if (action === "script-delete") {
-    const revision = state.revision;
-    openAction(t("deleteAgentScript"), `${t("deleteAgentScriptConfirm")}\n\n${scriptAbsolutePath(id)}`, async () => {
-      await request("agent-script", {operation: "delete", file: id, revision});
-      await refresh();
-      toast(t("agentScriptDeleted"));
-    }, true, "deleteAgentScript");
-    return;
-  }
-  if (action.startsWith("script-")) {
-    if (state.agentScriptActions) {
-      const result = await request("agent-script", {operation: action.slice("script-".length), file: id});
-      if (action === "script-run" && state.agentWindows && result.managed === false) toast(t("agentWindowUnmanaged"));
-      return;
-    }
-    if (action === "script-folder") {
-      const folder = /^startWtByProxyBat[\\/]/i.test(id) ? "agent-scripts" : "workbench";
-      return request("open-folder", {folder});
-    }
-    toast(t("error.script_actions_restart"), true);
-    return;
-  }
   if (action.startsWith("env-")) {
     const environment = state.agentEnvironments.find(item => item.id === id);
     if (action === "env-note") return openNoteEditor(environment, "environment", environmentName(environment), environmentDirectory(environment));
+    if (action === "env-locate") return relocate(environment);
     if (action === "env-edit") return openEnvironment(environment);
-    if (action === "env-scripts") return openEnvironmentScripts(environment);
-    if (action === "env-generate") return openEnvironmentGenerate(environment);
     if (action === "env-open") return withBusy(() => request("agent-environment", {operation: "open", id}));
     if (action === "env-remove") {
-      const details = [t("removeEnvironmentConfirm", {name: environmentName(environment)}), environment.home, t("keepEnvironmentFiles")];
+      const details = [t("removeEnvironmentConfirm", {name: environmentName(environment)}), environment.home, t("keepEnvironmentFiles")+impact("env:"+id)];
       openAction(t("removeEnvironment"), details.join("\n\n"), async () => {
         await request("agent-environment", {operation: "remove", id});
         await refresh();
@@ -3202,7 +2415,8 @@ async function handleTableAction(action, id) {
   if (action === "node-note") {
     if (!state.nodeDetails) { toast(t("nodeDetailsRestart"), true); return; }
     const node = state.nodes.find(item => item.id === id);
-    return openNoteEditor(node, "node", nodeAddress(node));
+    openNoteEditor(node, "node", nodeAddress(node));
+    return markNodeAddress($("#note-target"),node);
   }
   if (action === "add-http" || action === "add-port-pair") {
     const reuse = action === "add-http" ? state.entries.find(entry => entry.id === id) : null;
@@ -3214,26 +2428,14 @@ async function handleTableAction(action, id) {
     const payload = {nodeId: node.id, kind: "terminal"};
     if (reuse) payload.reuseSocksId = reuse.id;
     openAction(t(title), t(note, params), () => saved("save-entry", payload));
+    markNodeAddress($("#action-description"),node);
     return;
   }
   if (action === "edit-socks" || action === "edit-http") return openEntry(id, action.slice("edit-".length));
-  if (action === "entry-agent") {
-    if (!state.agentEnvironments) { toast(t("agentEnvironmentRestart"), true); return; }
-    const form = $("#agent-form");
-    form.reset();
-    form.elements.id.value = id;
-    const entry = state.entries.find(item => item.id === id);
-    const node = state.nodes.find(item => item.id === entry.nodeId);
-    populateAgentEnvironmentOptions();
-    $("#agent-target-ip").textContent = node.host;
-    $("#agent-error").textContent = "";
-    agentChoiceChanged();
-    $("#agent-dialog").showModal();
-    return;
-  }
   if (action === "node-delete") {
     const node = state.nodes.find(n => n.id === id);
-    openAction(t("deleteNode"), t("deleteNodeConfirm", {ip: node.host, count: node.entries.length}), () => saved("delete-node", {id}), true);
+    openAction(t("deleteNode"), t("deleteNodeConfirm", {ip: node.host, count: node.entries.length})+impact("node:"+id), () => saved("delete-node", {id}), true);
+    markNodeAddress($("#action-description"),node);
   }
   if (action === "entry-delete") {
     const entry = state.entries.find(e => e.id === id);
@@ -3242,7 +2444,7 @@ async function handleTableAction(action, id) {
       $("#entry-dialog").close();
     }, true);
   }
-  if (action === "restore") openAction(t("restore"), t("restoreConfirm", {backup: id}), () => saved("restore", {backup: id}), true);
+  if (action === "restore") return restorePreview(id);
   if (action === "node-test") return testNode(id);
 }
 
@@ -3302,57 +2504,6 @@ async function retryFailedNodes() {
   toast(t(skipped ? "retestFinishedWithSkipped" : "retestFinished", {count: batch.retested, skipped}));
 }
 
-function populateAgentEnvironmentOptions(selected = "") {
-  const select = $("#agent-form").elements.environmentId;
-  const richOptions = supportsOptionGraphics(select);
-  const options = [new Option(t("selectAgentEnvironment"), "")];
-  for (const environment of state.agentEnvironments || []) {
-    const label = `${environmentName(environment)} · ${AGENT_NAMES[environment.agent]}`;
-    const directory = environmentDirectory(environment);
-    const option = new Option(richOptions ? label : `${label} · ${directory}`, environment.id);
-    option.disabled = !environment.available;
-    if (richOptions) setOptionGraphic(option, agentLogo(environment.agent), directory);
-    options.push(option);
-  }
-  Array.from(select.options).forEach(option => option.remove());
-  select.append(...options);
-  select.value = selected;
-  $("#agent-create-environment").disabled = !state.agentDirectoryPicker;
-}
-
-async function agentChoiceChanged() {
-  const form = $("#agent-form");
-  const sequence = ++nodeAgentPreview;
-  const select = form.elements.environmentId;
-  const environment = state.agentEnvironments?.find(item => item.id === select.value);
-  const submit = $('button[type="submit"]', form);
-  submit.disabled = true;
-  $("#agent-script-preview").textContent = "";
-  $("#agent-existing-home").classList.toggle("hidden", !environment || supportsOptionGraphics(select));
-  $("#agent-error").textContent = "";
-  if (!environment) return;
-  $("#agent-existing-home").textContent = environmentDirectory(environment);
-  $("#agent-script-preview").textContent = t("loading");
-  try {
-    const result = await request("agent-environment", {operation: "preview", id: environment.id, entryIds: [form.elements.id.value]});
-    if (sequence !== nodeAgentPreview) return;
-    $("#agent-script-preview").textContent = result.files[0].filename;
-    submit.disabled = false;
-  } catch (error) {
-    if (sequence !== nodeAgentPreview) return;
-    $("#agent-script-preview").textContent = "";
-    $("#agent-error").textContent = errorText(error);
-  }
-}
-
-function showEnvironmentExports(files) {
-  const acp = files.some(file => file.client);
-  openAction(t("scriptGenerated"), t(acp ? "antigravityAcpReady" : "generatedScriptActionsHint"), null);
-  $("#action-detail").innerHTML = `<ul class="launcher-files generated-files">${files.map(file =>
-    `<li class="script-name">${scriptRecord(file.file, {agent: file.agent})}${file.client ? `<p class="form-note">${t("antigravityAcpClientConfig")}</p>
-      <pre class="agent-client-config">${escapeHtml(JSON.stringify(file.client, null, 2))}</pre>` : ""}</li>`).join("")}</ul>`;
-}
-
 function renderScriptAppButtons() {
   wtHistory.refreshLogos();
   for (const control of $$("[data-script-app]")) {
@@ -3360,6 +2511,7 @@ function renderScriptAppButtons() {
     const image = state.scriptAppIcons?.[field] || (field === "editor" ? state.scriptEditorIcon : "");
     setLabel(control, t(control.dataset.i18n), image);
     const path = state.scriptAppPaths?.[field];
+    if(field==="terminal")$("#wt-app-path").textContent=path||"wt.exe";
     if (path) control.dataset.tooltip = path;
     else delete control.dataset.tooltip;
   }
@@ -3398,7 +2550,7 @@ function renderUpstream() {
 function upstreamProbeDetails(result) {
   if (result?.error) return `<small class="warn"${tooltipAttributes(result.error.detail)}>${escapeHtml(t(`error.${result.error.code}`))}</small>`;
   if (!result?.ip) return '<div class="upstream-probe-main"></div>';
-  const flag = exitFlag(exitRegion(result.location));
+  const flag = addressFlag(exitRegion(result.location));
   const location = result.location || t("locationFailed");
   const [place, ...carrier] = location.split(/\s{2,}/);
   const latency = probeLatency(result);
@@ -3648,24 +2800,9 @@ async function initialize() {
       await withBusy(() => request("open-folder", {folder: button.dataset.openFolder}));
     } catch (error) { toast(errorText(error), true); }
   }));
-  $("#terminal-policy").addEventListener("click", () => {
-    openTerminalPolicyRepair().catch(error => toast(errorText(error), true));
-  });
-  $("#stop-workbench").addEventListener("click", async event => {
-    if (!window.confirm(t("stopWorkbenchConfirm"))) return;
-    const button = event.currentTarget;
-    button.disabled = true;
-    try {
-      await request("stop-workbench", {});
-      workbenchStopped = true;
-      taskbarStatus.disconnected();
-      workbenchConnection("workbenchStopped");
-    } catch (error) {
-      toast(errorText(error), true);
-    } finally {
-      button.disabled = false;
-    }
-  });
+  $("#terminal-policy").addEventListener("click", checkPolicy);
+  $("#check-policy").addEventListener("click", checkPolicy);
+  $("#stop-workbench").addEventListener("click", () => openAction(t("stopWorkbench"),t("stopWorkbenchConfirm")+"\n"+t("serviceHint"),()=>whenIdle("stop-workbench"),true,"stopWorkbench"));
   $("#minimize-terminals").addEventListener("click", async event => {
     const control = event.currentTarget;
     control.disabled = true;
@@ -3704,7 +2841,7 @@ async function initialize() {
   });
   $("#retry-failed").addEventListener("click", () => retryFailedNodes().catch(error => toast(errorText(error), true)));
   $("#refresh").addEventListener("click", () => withBusy(async () => {
-    await Promise.all([refresh(), refreshTerminalPolicy().catch(() => {})]);
+    await refresh();
   }).catch(error => toast(errorText(error), true)));
   $("#upstream-configure").addEventListener("click", openUpstream);
   for (const [selector, operation] of [["#upstream-label", "open-app"], ["#upstream-app-folder", "open-app-folder"]]) {
@@ -3799,15 +2936,6 @@ async function initialize() {
   });
   $("#add").addEventListener("click", () => tab === "agentEnvironments" ? openEnvironment() : openNode());
   $("#agent-register").addEventListener("click", openEnvironmentRegistration);
-  $("#agent-scan").addEventListener("click", async () => {
-    try {
-      await withBusy(async () => {
-        await request("agent-environment", {operation: "scan"});
-        await refresh();
-      });
-      toast(t("agentScanComplete"));
-    } catch (error) { toast(errorText(error), true); }
-  });
   $("#language").addEventListener("change", async event => {
     language = event.target.value;
     localStorage.setItem("proxy-manager-language", language);
@@ -3873,21 +3001,6 @@ async function initialize() {
         control.dataset.id === payload.id)?.focus({preventScroll: true});
     } catch (error) { $("#entry-error").textContent = errorText(error); }
   });
-  $("#agent-create-environment").addEventListener("click", () => openEnvironment());
-  $("#agent-form").elements.environmentId.addEventListener("change", agentChoiceChanged);
-  $("#agent-form").addEventListener("submit", async event => {
-    event.preventDefault();
-    const payload = Object.fromEntries(new FormData(event.currentTarget));
-    try {
-      const result = await withBusy(async () => {
-        const generated = await request("agent-environment", {operation: "generate", id: payload.environmentId, entryIds: [payload.id]});
-        await refresh();
-        return generated;
-      });
-      $("#agent-dialog").close();
-      showEnvironmentExports(result.files);
-    } catch (error) { $("#agent-error").textContent = errorText(error); }
-  });
   $("#environment-form").elements.agent.addEventListener("change", previewEnvironmentPath);
   $("#environment-parent-pick").addEventListener("click", async () => {
     try {
@@ -3902,18 +3015,12 @@ async function initialize() {
     const payload = Object.fromEntries(new FormData(event.currentTarget));
     const operation = payload.id ? "rename" : "create";
     try {
-      const result = await withBusy(async () => {
-        const saved = await request("agent-environment", {operation, ...payload});
+      await withBusy(async () => {
+        await request("agent-environment", {operation, ...payload});
         await refresh();
-        return saved;
       });
       $("#environment-dialog").close();
-      if ($("#agent-dialog").open) {
-        populateAgentEnvironmentOptions(result.id);
-        agentChoiceChanged();
-      } else {
-        toast(t("environmentSaved"));
-      }
+      toast(t("environmentSaved"));
     } catch (error) {
       if (error.code === "environment_directory_changed" && operation === "create") await previewEnvironmentPath();
       $("#environment-error").textContent = errorText(error);
@@ -3933,20 +3040,6 @@ async function initialize() {
       toast(t("environmentRegistered"));
     } catch (error) { $("#register-environment-error").textContent = errorText(error); }
   });
-  $("#environment-target-list").addEventListener("change", updateEnvironmentPreview);
-  $("#environment-generate-form").addEventListener("submit", async event => {
-    event.preventDefault();
-    const payload = environmentGenerationPayload(event.currentTarget, "generate");
-    try {
-      const result = await withBusy(async () => {
-        const generated = await request("agent-environment", payload);
-        await refresh();
-        return generated;
-      });
-      $("#environment-generate-dialog").close();
-      showEnvironmentExports(result.files);
-    } catch (error) { $("#environment-generate-error").textContent = errorText(error); }
-  });
   document.addEventListener("click", event => {
     const button = event.target.closest("button[data-action]");
     if (button) handleTableAction(button.dataset.action, button.dataset.id).catch(error => toast(errorText(error), true));
@@ -3959,13 +3052,167 @@ async function initialize() {
       $("#action-dialog").close();
     } catch (error) { $("#action-description").textContent = errorText(error); }
   });
-  $("#apply").addEventListener("click", () => openAction(t("apply"), t("applyConfirm"), async () => {
-    const result = await request("apply", {});
-    await refresh();
-    toast(t("applied"));
-    console.info(result.output);
-  }));
-  if (state?.needsSetup) openUpstream();
+  $("#apply").addEventListener("click", () => openAction(t("apply"),t("applyConfirm")+"\n"+t("serviceHint"),()=>whenIdle("apply")));
+  if (state?.onboarding) setupGuide.init();
+  else if (state?.needsSetup) openUpstream();
 }
 
 document.addEventListener("DOMContentLoaded", initialize);
+
+// Cross-page shortcuts use stable IDs, not labels or exported filenames.
+function usageMarkup(key, enabled) {
+  return '<div class="usage" data-usage="'+escapeHtml(key)+'"><button type="button" class="text-button usage-count"></button>'+
+    (enabled?'<button class="icon-button" data-create '+tooltipAttributes(t("termNew"))+' aria-label="'+escapeHtml(t("termNew"))+'">'+icon("plus")+'</button>':"")+'</div>';
+}
+function updateUsage() {
+  if (!state) return;
+  for (const cell of $$(".usage")) {
+    const rows=terminalDesk.related(cell.dataset.usage);
+    const live=rows.filter(r=>!r.closed).length;
+    const counter=$(".usage-count",cell);
+    counter.disabled=!rows.length;
+    const label=rows.length?t("termUsage",{live,closed:rows.length-live}):t("unused");
+    if(counter.textContent!==label) counter.textContent=label;
+    counter.classList.toggle("has-live",!!live);
+  }
+  if(tab==="agentEnvironments") {
+    const envs=state.agentEnvironments;
+    $("#panel-caption").textContent=t("profileCount",{all:envs.length,usable:envs.filter(e=>e.available).length});
+  }
+}
+function impact(key) {
+  const rows=terminalDesk.related(key);
+  return rows.length ? "\n\n"+t("affected",{count:rows.length})+"\n"+rows.map(r=>
+    (r.closed?t("wtClosed"):t("termLive"))+" · "+(r.alias || r.title || r.agent || r.id.slice(0,8))).join("\n"):"";
+}
+function envFilter() {
+  const vendor=$("#env-vendor");
+  vendor.classList.toggle("hidden",tab!=="agentEnvironments");
+  if (tab!=="agentEnvironments") return;
+  const id=vendor.value || sessionStorage.getItem("profile-vendor") || "";
+  Array.from(vendor.options).forEach(o=>o.remove());
+  vendor.append(new Option(t("wtAllAgents"),""));
+  for(const agent of new Set(state.agentEnvironments.map(e=>e.agent))) {
+    const opt=new Option(AGENT_NAMES[agent]||agent,agent);
+    if (supportsOptionGraphics(vendor)) setOptionGraphic(opt,agentLogo(agent),"");
+    vendor.append(opt);
+  }
+  vendor.setAttribute("aria-label",t("wtAllAgents"));
+  vendor.value=id;
+  if(vendor.selectedIndex<0)vendor.value="";
+}
+function goSettings() {
+  if(tab!=="settings") { history.pushState(null,"",TAB_HASHES.settings); navigateToLocation(); }
+}
+let queuedJob;
+async function whenIdle(action) {
+  if(!state.taskProtection)throw Object.assign(new Error(),{code:"upgradeRequired"});
+  if(queuedJob)throw Object.assign(new Error(),{code:"alreadyWaiting"});
+  const revision=state.revision;
+  const bar=$("#restart-queue");
+  const job=queuedJob={};
+  function cancel(){
+    if(job!==queuedJob)return;
+    clearTimeout(job.timer); queuedJob=null;bar.classList.add("hidden");
+  }
+  $("button",bar).onclick=cancel;
+  async function run() {
+    if(job!==queuedJob)return;
+    try {
+      const status=await request("task-status",{});
+      if(job!==queuedJob)return;
+      if(status.waiting.length) {
+        $("span",bar).textContent=t("waitingTasks",{count:status.waiting.length})+" · "+
+          status.waiting.map(r=>r.label+" ("+t("phase."+r.phase)+")").join("、");
+        bar.classList.remove("hidden");
+        job.timer=setTimeout(run,3500);return;
+      }
+      if(state.revision!==revision && action==="apply")throw Object.assign(new Error(),{code:"staleOperation"});
+      $("button",bar).disabled=true;
+      $("span",bar).textContent=t("executingAction");
+      bar.classList.remove("hidden");
+      const data=await request(action,{revision});
+      cancel();
+      if(action==="apply"){ await refresh();toast(t("applied")); }
+      else {workbenchStopped=true; taskbarStatus.disconnected(); workbenchConnection("workbenchStopped");}
+    } catch(e) {
+      if(job!==queuedJob)return;
+      if(e.code==="tasks_running") {
+        $("span",bar).textContent=errorText(e);bar.classList.remove("hidden");
+        job.timer=setTimeout(run,2500);return;
+      }
+      cancel();toast(errorText(e),true);
+    } finally { if(!queuedJob || queuedJob===job)$("button",bar).disabled=false; }
+  }
+  await run();
+}
+let backupLimit=30, backupQuery="", indexingBackups=false;
+const backupTerms = new Map();
+async function indexBackups() {
+  if (indexingBackups || !state.taskProtection) return;
+  const ids=state.backups.map(b=>b.id).filter(id=>!id.startsWith("desk-")&&!backupTerms.has(id));
+  if (!ids.length) return;
+  indexingBackups=true;
+  try {
+    while(ids.length && tab==="backups" && backupQuery) {
+      const data=await request("workbench-data",{operation:"index",ids:ids.splice(0,30)});
+      for (const [id,text] of Object.entries(data.index)) backupTerms.set(id,text);
+      if(tab==="backups" && backupQuery) renderTable();
+    }
+  } catch (error) {
+    if (tab==="backups") toast(errorText(error),true);
+  } finally { indexingBackups=false; }
+}
+function filterBackups(query) {
+  if(query!==backupQuery){backupQuery=query;backupLimit=30;}
+  if (query) indexBackups();
+  const rows=state.backups.filter(b=>[b.id,b.label,b.created.replace("T"," "),t("operation."+b.label),backupTerms.get(b.id)]
+      .join(" ").toLowerCase().includes(query));
+  $("#backup-more").classList.toggle("hidden",backupLimit>=rows.length);
+  return rows;
+}
+async function restorePreview(id) {
+  if(!state.taskProtection) throw Object.assign(new Error(),{code:"upgradeRequired"});
+  const revision=state.revision;
+  const data=await withBusy(()=>request("workbench-data",{operation:"preview",backup:id}));
+  if(tab!=="backups")return;
+  const work=id.startsWith("desk-");
+  const plan=work ? [t("dataScope"),t("dataPreview",data),t("closedRestore")] :
+    [t("restoreConfirm",{backup:id}), ...["added","removed","changed"].filter(k=>data[k].length).map(k=>t("delta."+k)+"\n"+data[k].join("\n")),
+     data.core?t("coreChanged"):"",data.upstream?t("upstreamChanged"):"",t("proxyOnly")];
+  openAction(t("restore"),plan.filter(Boolean).join("\n\n"),async()=>{
+    if(work){
+      await request("workbench-data",{operation:"restore",revision,backup:id,hashes:data.hashes});
+      location.reload();
+    } else {
+      const result=await request("restore",{backup:id,revision});
+      await refresh();toast(t("restoreSuccess",{backup:result.backup}));
+    }
+  },true,"restore");
+}
+async function relocate(environment) {
+  const revision=state.revision;
+  const picked=await withBusy(()=>request("agent-environment",{operation:"pick-folder",mode:"register",language}));
+  if(!picked.path)return;
+  const checked=await withBusy(()=>request("agent-environment",{operation:"inspect",source:"directory",path:picked.path,revision}));
+  if(checked.agent!==environment.agent)throw Object.assign(new Error(),{code:"environment_directory_changed"});
+  openAction(t("relocate"),environmentName(environment)+"\n"+environment.home+"\n→ "+checked.home+
+    "\n\n"+t("relocateWarning")+impact("env:"+environment.id),async()=>{
+      await request("agent-environment",{operation:"relocate",id:environment.id,path:picked.path,expectedHome:checked.home,revision});
+      await refresh();toast(t("relocated"));
+  },false,"relocate");
+}
+$("#browser-alert").onclick=goSettings;
+$("#env-vendor").onchange=e=>{sessionStorage.setItem("profile-vendor",e.target.value);renderTable();};
+$("#data-backup").onclick=()=>openAction(t("dataBackup"),t("dataScope")+"\n\n"+t("dataPath"),async()=>{
+  await request("workbench-data",{operation:"snapshot"});await refresh();toast(t("snapshotCreated"));
+});
+$("#table-container").addEventListener("click",e=>{
+  const cell=e.target.closest(".usage");
+  if(cell && e.target.closest("button")) terminalDesk.fromResource(cell.dataset.usage,!!e.target.closest("[data-create]"));
+});
+function showOlder() {if(tab==="backups"){backupLimit+=30; renderTable();}}
+$("#backup-more").onclick=showOlder;
+new IntersectionObserver(entries=>{
+  if(entries.some(e=>e.isIntersecting)&&tab==="backups")showOlder();
+},{rootMargin:"120px"}).observe($("#backup-more"));

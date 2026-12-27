@@ -7,48 +7,61 @@
   <link rel="icon" href="/static/img/ai-environment-manager.ico" sizes="any">
   <link rel="stylesheet" href="/static/css/proxy-manager.css">
   <link rel="stylesheet" href="/static/css/wt-messages.css">
+  <link rel="stylesheet" href="/static/css/onboarding.css">
+  <link rel="stylesheet" href="/static/vendor/xterm/xterm.css">
+  <link rel="stylesheet" id="terminal-css" nonce="terminal-style" href="/static/css/terminals.css">
   <script defer src="/static/js/proxy-manager.js"></script>
   <script defer src="/static/js/wt-chat.js"></script>
   <script defer src="/static/js/wt-messages.js"></script>
+  <script defer src="/static/js/terminals.js"></script>
+  <script defer src="/static/js/onboarding.js"></script>
 </head>
 <body>
   <aside class="sidebar">
     <div class="brand"><img class="brand-mark" src="/static/img/ai-environment-manager.png" alt=""><span data-i18n="title">Agent环境管理器</span></div>
-    <nav aria-label="Navigation">
-      <button class="nav-button active" data-tab="nodes" data-icon="network" data-i18n="nodes"></button>
-      <button class="nav-button" data-tab="agentEnvironments" data-icon="terminal" data-i18n="agentEnvironments"></button>
+    <button type="button" id="sidebar-toggle" aria-controls="main-nav" aria-expanded="true"></button>
+    <nav id="main-nav" aria-label="Navigation">
+      <button class="nav-button" data-tab="terminals" data-icon="terminal" data-i18n="terminals"></button>
       <button class="nav-button hidden" id="all-wt-messages" data-tab="wtHistory" data-icon="chat" data-i18n="wtHistory"></button>
+      <button class="nav-button" data-tab="agentEnvironments" data-icon="layers" data-i18n="agentEnvironments"></button>
+      <button class="nav-button active" data-tab="nodes" data-icon="network" data-i18n="nodes"></button>
       <button class="nav-button" data-tab="backups" data-icon="archive" data-i18n="backups"></button>
+      <button type="button" class="nav-button" data-tab="settings" data-icon="gear" data-i18n="settings"></button>
       <a id="help-link" class="nav-button help-link" href="/help" data-icon="help" data-i18n="helpGuide"></a>
     </nav>
+    <div id="task-overview"></div>
     <div class="folder-shortcuts">
-      <button type="button" id="unread-window-replies" class="hidden" data-icon="note"></button>
+      <button id="browser-alert" class="hidden" data-icon="block" data-i18n="browserAlert"></button>
+
       <button type="button" id="minimize-terminals" data-icon="minimize" data-i18n="minimizeTerminals" disabled></button>
-      <button type="button" id="terminal-policy" data-icon="shield" data-i18n="repairTerminalPolicy"></button>
-      <button type="button" id="stop-workbench" class="hidden" data-icon="power" data-i18n="stopWorkbench"></button>
+      <button type="button" id="terminal-policy" class="hidden" data-icon="alert" data-i18n="terminalPolicyBlocked"></button>
+
     </div>
     <div class="sidebar-bottom">
-      <div class="sidebar-info">
-        <span class="local-mark">127.0.0.1</span>
-        <a id="project-version" target="_blank" rel="noopener noreferrer"></a>
+      <div class="service-meta">
+        <span class="local-mark">127.0.0.1</span><a id="project-version" class="service-version" dir="ltr" href="https://github.com/yuebai9527/agent-environment-manager/releases/tag/v0.5.0" target="_blank" rel="noopener noreferrer">v0.5.0</a>
+        <span data-i18n="serviceRestart"></span><time class="service-start" dir="ltr">—</time>
       </div>
       <p data-i18n="localOnly"></p>
-      <div class="sidebar-language">
-        <label for="language" data-i18n="language"></label>
-        <select id="language"><option value="zh">简体中文</option><option value="en">English</option></select>
-      </div>
       <div class="sidebar-author">
-        <a id="project-author" target="_blank" rel="noopener noreferrer"></a>
-        <a id="project-contact" target="_blank" rel="noopener noreferrer" data-icon="external" data-i18n="contactAuthor"></a>
+        <a id="project-author" href="https://github.com/yuebai9527" target="_blank" rel="noopener noreferrer">@yuebai9527</a>
+        <a id="project-contact" href="https://github.com/yuebai9527/agent-environment-manager/issues" target="_blank" rel="noopener noreferrer" data-i18n="contactAuthor"></a>
+        <a id="project-email" href="mailto:yuebai9527@gmail.com">yuebai9527@gmail.com</a>
       </div>
-      <a id="project-email" data-icon="mail" rel="noreferrer"></a>
+      <label for="language" data-i18n="language"></label>
+      <select id="language"><option value="zh">简体中文</option><option value="en">English</option></select>
     </div>
   </aside>
   <main>
     <div id="workbench-connection" class="notice pending-notice hidden" role="status"></div>
     <div id="pending" class="notice pending-notice hidden"><span role="status" data-i18n="pendingNotice"></span></div>
-    <header class="workspace-header">
-      <h1 data-i18n="title">Agent环境管理器</h1>
+    <div class="hidden" id="restart-queue"><span role="status"></span><button class="secondary" data-i18n="cancelWait"></button></div>
+    <section id="system-settings" class="hidden">
+      <h2 data-i18n="settings"></h2>
+      <section id="guide-setting" class="setting-section hidden"><div><h3 data-i18n="guideTitle"></h3><p data-i18n="guideDesc"></p></div>
+        <button type="button" class="secondary" data-guide="welcome" data-icon="terminal" data-i18n="guideOpen"></button>
+      </section>
+      <section class="setting-section"><h3 data-i18n="settingsBrowser"></h3>
       <section class="browser-tools" aria-labelledby="browser-tools-title">
         <div class="browser-summary">
           <h2 id="browser-tools-title"><span class="browser-title"><span id="browser-marks" aria-hidden="true"></span><span data-i18n="browserTools"></span></span><span id="browser-state" class="browser-state hidden" role="status"></span></h2>
@@ -60,11 +73,28 @@
           <button type="button" class="secondary" data-browser-action="clear-log" data-icon="trash" data-i18n="browserClearLog"></button>
         </div>
       </section>
-      <div class="header-actions">
-        <div class="header-cluster">
-          <button type="button" class="secondary" data-script-app="terminal" data-icon="terminal" data-i18n="scriptTerminal"></button>
-          <button type="button" class="secondary" data-script-app="editor" data-icon="edit" data-i18n="scriptEditor"></button>
+      </section>
+      <section class="setting-section"><div><h3 data-i18n="scriptTerminal"></h3><p id="wt-app-path" dir="ltr"></p></div>
+          <button type="button" class="secondary" data-script-app="terminal" data-icon="terminal" data-i18n="scriptTerminal"></button>      </section>
+      <section class="setting-section policy-setting">
+        <div>
+          <div class="policy-heading"><h3 data-i18n="policyHeading"></h3>
+            <span id="policy-status" role="status"></span>
+          </div>
+          <p id="policy-detail" data-i18n="policyHint"></p>
         </div>
+        <button type="button" id="check-policy" class="secondary" data-icon="shield" data-i18n="repairTerminalPolicy" aria-describedby="policy-detail"></button>
+      </section>
+      <section class="setting-section"><div><h3 data-i18n="serviceHeading"></h3>
+        <p class="service-detail"><span data-i18n="serviceVersion"></span><span class="service-version" dir="ltr">—</span>
+          <span data-i18n="serviceRestart"></span><time class="service-start" dir="ltr">—</time></p>
+        <p data-i18n="serviceHint"></p></div>
+      <button type="button" id="stop-workbench" class="hidden secondary" data-icon="power" data-i18n="stopWorkbench"></button>      </section>
+    </section>
+    <header class="workspace-header">
+      <h1 data-i18n="title">Agent环境管理器</h1>
+      <div class="header-actions">
+
         <div class="header-cluster">
           <button id="refresh" class="secondary" data-icon="refresh" data-i18n="refresh"></button>
           <button id="apply" class="primary" data-icon="power" data-i18n="apply"></button>
@@ -120,9 +150,11 @@
           </select>
         </div>
         <p id="panel-caption"></p>
+        <select id="env-vendor" class="illustrated-select hidden"><button type="button"><selectedcontent></selectedcontent></button></select>
         <div class="panel-actions">
+          <button id="data-backup" class="primary hidden" data-icon="archive" data-i18n="dataBackup"></button>
           <button id="retry-failed" type="button" class="secondary hidden" data-icon="refresh" disabled></button>
-          <button id="agent-scan" type="button" class="text-button hidden" data-icon="search" data-i18n="scanAgentScripts"></button>
+          <button id="agent-discover" type="button" class="secondary hidden" data-guide="discover" data-icon="search" data-i18n="guideDiscover"></button>
           <button id="agent-register" type="button" class="secondary hidden" data-icon="folder" data-i18n="registerEnvironment"></button>
           <button id="add" class="primary" data-icon="plus"></button>
         </div>
@@ -130,13 +162,175 @@
       <span id="retest-announcement" class="sr-only" role="status"></span>
       <span id="node-order-announcement" class="sr-only" role="status"></span>
       <div id="table-container" class="table-scroll"></div>
+      <button type="button" id="backup-more" class="hidden secondary" data-i18n="loadOlder"></button>
       <div id="node-order-actions" popover role="group">
         <button type="button" class="secondary" data-node-move="up" data-icon="up" data-i18n="nodeMoveUp"></button>
         <button type="button" class="secondary" data-node-move="down" data-icon="down" data-i18n="nodeMoveDown"></button>
       </div>
     </section>
+    <section id="terminal-workspace" class="hidden">
+      <div class="term-toolbar">
+        <div class="term-rail-tools">
+          <button data-term="rail" data-icon="rail"></button>
+          <h2 data-i18n="terminals"></h2>
+          <span id="term-total"></span>
+          <button class="primary" data-term="new" data-icon="plus" data-i18n="termNew"></button>
+        </div>
+        <div id="term-tabs"></div>
+        <div class="term-view-tools">
+          <div class="term-layouts">
+            <button data-term="single" data-icon="single"></button>
+            <button data-term="columns" data-icon="columns"></button>
+            <button data-term="rows" data-icon="rows"></button>
+            <button data-term="grid" data-icon="panes"></button>
+          </div>
+          <div class="term-zoom">
+            <button data-term="smaller" data-icon="minus"></button>
+            <button data-term="reset">100%</button>
+            <button data-term="larger" data-icon="plus"></button>
+          </div>
+          <button data-term="find" data-icon="search"></button>
+          <button data-term="expand" data-icon="expand"></button>
+        </div>
+      </div>
+      <div class="term-body">
+        <aside class="term-rail">
+          <div class="term-search">
+            <div class="search-field"><span data-icon="search"></span><input type="search" id="term-filter" data-placeholder="termFilter"></div>
+          </div>
+          <div class="term-filters" role="group">
+            <label><input type="checkbox" id="term-running" checked aria-controls="term-list"><span data-i18n="termLive"></span></label>
+            <label><input type="checkbox" id="term-closed" checked aria-controls="term-list"><span data-i18n="termRestore"></span></label>
+            <select id="term-scope" class="illustrated-select"><button type="button"><selectedcontent></selectedcontent></button></select>
+
+          </div>
+          <div id="term-phases"></div>
+          <div id="term-list"></div>
+          <div id="term-effects">
+            <div class="term-watermark-option">
+              <label for="term-watermark-opacity" data-i18n="termWatermarkOpacity"></label>
+              <div class="term-stepper">
+                <button type="button" data-icon="minus" data-hint="termWatermarkFainter"></button>
+                <input id="term-watermark-opacity" type="number" min="0" max="100" value="16" autocomplete="off" data-hint="termWatermarkOpacityHint">
+                <span aria-hidden="true">%</span>
+                <button type="button" data-icon="plus" data-hint="termWatermarkStronger"></button>
+              </div>
+            </div>
+            <div class="term-watermark-option">
+              <label for="term-watermark-size" data-i18n="termWatermarkSize"></label>
+              <div class="term-stepper">
+                <button type="button" data-icon="minus" data-hint="termWatermarkSmaller"></button>
+                <input id="term-watermark-size" type="number" value="100" step="any" autocomplete="off" data-hint="termWatermarkSizeHint">
+                <span aria-hidden="true">%</span>
+                <button type="button" data-icon="plus" data-hint="termWatermarkLarger"></button>
+              </div>
+            </div>
+            <label class="term-cue-option">
+              <span data-i18n="termSwitchCue"></span>
+              <input type="checkbox" role="switch" id="term-switch-cue" checked>
+            </label>
+          </div>
+        </aside>
+        <div id="term-rail-resize" role="separator" tabindex="0" aria-orientation="vertical" aria-controls="term-list"></div>
+        <div id="term-panes"></div>
+      </div>
+      <div id="term-find" class="hidden">
+        <input type="search" data-placeholder="termFindText">
+        <button data-term="prev" data-icon="up"></button>
+        <button data-term="next" data-icon="down"></button>
+        <button data-term="dismiss" data-icon="close"></button>
+      </div>
+    </section>
     <footer><span data-i18n="configFile"></span><code id="config-path"></code><span data-i18n="saveNote"></span></footer>
   </main>
+
+  <dialog id="term-details" aria-labelledby="term-details-title">
+    <form id="term-details-form">
+      <div class="dialog-heading"><h2 id="term-details-title" data-i18n="termDetails"></h2><button type="button" class="close" data-close="term-details">×</button></div>
+      <div class="term-details-body">
+        <div class="term-fields" id="term-session-fields"></div>
+        <section class="term-detail-node">
+          <div class="term-fields"></div>
+          <label class="node-note-field"><span data-i18n="termNodeNote"></span><textarea name="nodeNote" rows="2" maxlength="500"></textarea></label>
+        </section>
+        <section class="term-detail-env">
+          <div class="term-fields"></div>
+          <label class="node-note-field"><span data-i18n="termEnvNote"></span><textarea name="envNote" rows="2" maxlength="500"></textarea></label>
+        </section>
+      </div>
+      <p class="form-error" role="alert"></p>
+      <div class="dialog-actions"><button type="button" class="secondary" data-close="term-details" data-i18n="cancel"></button><button type="submit" class="primary" data-icon="check" data-i18n="termSaveNotes"></button></div>
+    </form>
+  </dialog>
+  <dialog id="guide" aria-labelledby="guide-title">
+    <div class="guide-top"><img src="/static/img/ai-environment-manager.png" alt=""><strong id="guide-title"></strong>
+      <div id="guide-progress"></div><button type="button" id="guide-exit" class="close"></button>
+    </div>
+    <form autocomplete="off">
+      <div id="guide-content"></div>
+      <div id="guide-message" role="status" aria-live="polite"></div>
+      <div id="guide-actions"></div>
+    </form>
+  </dialog>
+  <dialog id="term-picker">
+    <div class="term-picker-head"><strong data-i18n="termNew"></strong><button class="close" data-close="term-picker"></button></div>
+    <form id="term-direct" autocomplete="off">
+      <div class="term-choice"><span id="term-node-label" data-i18n="termNode"></span>
+        <select id="term-node" aria-labelledby="term-node-label" class="illustrated-select" required><button type="button"><selectedcontent></selectedcontent></button></select>
+      </div>
+      <div class="term-choice"><span id="term-environment-label" data-i18n="termEnv"></span>
+        <select id="term-environment" aria-labelledby="term-environment-label" class="illustrated-select" required><button type="button"><selectedcontent></selectedcontent></button></select>
+      </div>
+      <div class="term-work-folder">
+        <label for="term-cwd" data-i18n="termCwd"></label>
+        <div>
+          <input id="term-cwd" type="text" list="term-recent-folders" required spellcheck="false" dir="ltr">
+          <datalist id="term-recent-folders"></datalist>
+          <button type="button" id="term-browse" data-icon="folder" data-i18n="termBrowse"></button>
+          <button type="button" id="term-child" data-icon="plus" data-i18n="termSubfolder"></button>
+        </div>
+        <input type="text" id="term-child-name" class="hidden" data-placeholder="termFolderName" spellcheck="false">
+        <small id="term-plan" role="status"></small>
+      </div>
+      <div class="term-new-identity">
+        <div><label for="term-new-alias" data-i18n="termNewIdentity"></label>
+          <small id="term-identity-hint" data-i18n="termIdentityHint"></small></div>
+        <div>
+          <button type="button" id="term-new-avatar" aria-haspopup="dialog" aria-describedby="term-identity-hint">
+            <span id="term-new-symbol"></span><span data-i18n="termPickAvatar"></span>
+          </button>
+          <input id="term-new-alias" maxlength="80" autocomplete="off" data-placeholder="termAliasHint" aria-describedby="term-identity-hint">
+        </div>
+      </div>
+      <div class="form-error" role="alert"></div>
+      <div class="term-direct-actions">
+        <button type="button" class="hidden" id="term-previous" data-guide="resume" data-icon="clock" data-i18n="guideResume"></button>
+        <button type="button" id="term-external" data-icon="terminal" data-i18n="termResumeWT"></button>
+        <button type="submit" id="term-embedded" class="primary" data-icon="plus" data-i18n="termResume"></button>
+      </div>
+    </form>
+  </dialog>
+  <div id="term-menu" class="hidden" role="menu"></div>
+  <dialog id="term-args">
+    <form>
+      <h3 data-i18n="editAgentWindowArguments"></h3>
+      <p id="term-args-target"></p>
+      <input id="term-args-value" maxlength="4096" autocomplete="off" autofocus data-i18n-placeholder="agentWindowArgumentsPlaceholder">
+      <p data-i18n="agentWindowArgumentsHint"></p>
+      <p class="form-error" role="alert"></p>
+      <div class="dialog-actions"><button type="button" class="secondary" data-close="term-args" data-i18n="cancel"></button><button class="primary" data-i18n="save"></button></div>
+    </form>
+  </dialog>
+  <dialog id="term-name">
+    <form method="dialog">
+      <div class="term-name-heading">
+        <div id="term-avatar-preview"></div>
+        <label><span data-i18n="agentWindowAlias"></span><input id="term-alias" maxlength="80" autocomplete="off" autofocus></label>
+      </div>
+      <p class="form-error" role="alert"></p>
+      <div class="dialog-actions"><button type="button" class="secondary" data-close="term-name" data-i18n="cancel"></button><button class="primary" data-i18n="save"></button></div>
+    </form>
+  </dialog>
   <div id="toast" role="status" class="toast hidden"></div>
   <section id="wt-history" class="hidden" aria-labelledby="wt-history-title">
     <div class="wt-history-header">
@@ -233,17 +427,7 @@
     <div id="wt-viewer-note" role="status"></div>
   </dialog>
   <div id="tooltip" role="tooltip" class="tooltip" hidden></div>
-  <template id="script-windows-template"><section class="script-windows-popup" role="group">
-    <header class="script-windows-header">
-      <div class="script-windows-logo" aria-hidden="true"></div><strong class="script-windows-heading"></strong>
-      <button type="button" class="icon-button" data-new-window></button>
-      <button type="button" class="icon-button" data-pin-window-panel aria-pressed="false"></button>
-      <button type="button" class="icon-button" data-close-window-panel></button>
-    </header>
-    <input class="script-window-search" type="search" autocomplete="off" spellcheck="false">
-    <div class="script-windows-list"></div>
-    <form class="script-window-editor hidden">
-      <label><span data-i18n="agentWindowAlias"></span><input name="alias" maxlength="80" autocomplete="off" data-placeholder="agentWindowAliasPlaceholder"></label>
+  <template id="terminal-avatar-template">
       <div class="script-window-emoji-editor">
         <label><span class="script-window-emoji-caption"><span data-i18n="agentWindowEmoji"></span><span role="status" class="script-window-emoji-draft hidden" data-i18n="agentWindowEmoji.unsaved"></span></span><input name="emoji" maxlength="64" autocomplete="off" spellcheck="false" data-placeholder="agentWindowEmojiPlaceholder"></label>
         <div class="script-window-emoji-presets" role="group"></div>
@@ -266,16 +450,7 @@
           </div>
         </div>
       </div>
-      <p class="form-note script-window-args-hint hidden" data-i18n="agentWindowArgumentsHint"></p>
-      <p class="form-error" role="alert"></p>
-      <div class="script-window-editor-actions">
-        <button type="button" class="secondary" data-cancel-window-alias data-i18n="cancel"></button>
-        <button type="submit" class="primary" data-i18n="save"></button>
-      </div>
-    </form>
-    <code class="script-window-path"></code>
-    <button type="button" class="script-window-resize"></button>
-  </section></template>
+  </template>
   <dialog id="loading" class="loading hidden" aria-live="polite"><div class="spinner"></div><p data-i18n="loading"></p></dialog>
 
   <dialog id="node-dialog">
@@ -312,30 +487,8 @@
         <label id="entry-http-field"><span data-i18n="httpPort"></span><input name="httpPort" type="number" min="1" max="65535" required></label>
       </div>
       <p id="entry-edit-hint" class="form-note" data-i18n="entrySaveHint"></p>
-      <p id="entry-script-hint" class="form-note" data-i18n="entryScriptHint"></p>
       <p id="entry-error" class="form-error" role="alert"></p>
       <div class="dialog-actions"><button type="button" id="entry-delete" class="text-button danger-text hidden" data-action="entry-delete" data-icon="trash" data-i18n="deleteEntry"></button><button type="button" class="secondary" data-icon="close" data-close="entry-dialog" data-i18n="cancel"></button><button type="submit" class="primary" data-icon="check" data-i18n="save"></button></div>
-    </form>
-  </dialog>
-
-  <dialog id="agent-dialog">
-    <form id="agent-form">
-      <div class="dialog-heading"><h2 data-i18n="generateAgentScript"></h2><button type="button" class="close" data-close="agent-dialog" aria-label="Close">&times;</button></div>
-      <input name="id" type="hidden">
-      <p class="agent-target"><span data-i18n="agentTargetIp"></span><strong id="agent-target-ip" class="address"></strong></p>
-      <div class="agent-environment-picker">
-        <label>
-          <span data-i18n="agentEnvironment"></span>
-          <select name="environmentId" class="illustrated-select" required>
-            <button type="button"><selectedcontent></selectedcontent></button>
-          </select>
-        </label>
-        <button id="agent-create-environment" type="button" class="secondary" data-icon="plus" data-i18n="newAgentEnvironment"></button>
-      </div>
-      <p id="agent-existing-home" class="form-note hidden"></p>
-      <p class="form-note"><span data-i18n="agentScriptPreview"></span><br><strong id="agent-script-preview" class="script-name"></strong></p>
-      <p id="agent-error" class="form-error" role="alert"></p>
-      <div class="dialog-actions"><button type="button" class="secondary" data-icon="close" data-close="agent-dialog" data-i18n="cancel"></button><button type="submit" class="primary" data-icon="terminal" data-i18n="generateNewScript"></button></div>
     </form>
   </dialog>
 
@@ -392,24 +545,6 @@
     </form>
   </dialog>
 
-  <dialog id="environment-generate-dialog">
-    <form id="environment-generate-form">
-      <div class="dialog-heading"><h2 data-i18n="generateAgentScript"></h2><button type="button" class="close" data-close="environment-generate-dialog" aria-label="Close">&times;</button></div>
-      <input name="id" type="hidden">
-      <p id="environment-generate-target" class="agent-target"></p>
-      <fieldset class="environment-targets"><legend data-i18n="selectAgentTargets"></legend><div id="environment-target-list"></div></fieldset>
-      <div id="environment-preview" aria-live="polite"></div>
-      <p id="environment-generate-error" class="form-error" role="alert"></p>
-      <div class="dialog-actions"><button type="button" class="secondary" data-icon="close" data-close="environment-generate-dialog" data-i18n="cancel"></button><button type="submit" class="primary" data-icon="terminal" data-i18n="generateNewScript"></button></div>
-    </form>
-  </dialog>
-
-  <dialog id="environment-scripts-dialog">
-    <div class="dialog-heading"><h2 data-i18n="environmentScripts"></h2><button type="button" class="close" data-close="environment-scripts-dialog" aria-label="Close">&times;</button></div>
-    <p id="environment-scripts-target" class="agent-target"></p>
-    <div id="environment-script-list"></div>
-    <div class="dialog-actions"><button id="environment-open-scripts" type="button" class="secondary" data-open-folder="agent-scripts" data-icon="folder" data-i18n="openAgentScriptFolder"></button><button type="button" class="primary" data-icon="check" data-close="environment-scripts-dialog" data-i18n="close"></button></div>
-  </dialog>
   <dialog id="upstream-dialog" aria-labelledby="upstream-title">
     <form id="upstream-form">
       <div class="dialog-heading"><h2 id="upstream-title" data-i18n="upstream"></h2><button type="button" class="close" data-close="upstream-dialog" aria-label="Close">&times;</button></div>

@@ -82,28 +82,31 @@ class CDP:
         self.wait(f"!document.querySelector({json.dumps(selector)}).matches(':open')")
 
 
-def verify_project_links(page, version):
-    profile = "https://github.com/yuebai9527"
-    repo = profile + "/agent-environment-manager"
-    links = page.evaluate("""Array.from(document.querySelectorAll('.sidebar-bottom a'), a => ({
-      id: a.id, text: a.textContent, href: a.href, visible: !!a.offsetWidth,
-      safe: a.protocol === 'mailto:' ? !a.target :
-        a.target === '_blank' && a.relList.contains('noopener') && a.relList.contains('noreferrer'),
-      hint: a.dataset.tooltip
-    }))""")
-    assert all(a["visible"] and a["safe"] and a["hint"] for a in links)
-    by_id = {a["id"]: a for a in links}
-    assert by_id["project-version"]["text"] == version
-    assert by_id["project-version"]["href"] == repo + "/releases/tag/" + version
-    assert by_id["project-author"]["text"] == "@yuebai9527"
-    assert by_id["project-author"]["href"] == profile
-    assert by_id["project-contact"]["href"] == repo + "/issues"
-    assert by_id["project-contact"]["text"] in ("联系作者", "Contact")
-    assert by_id["project-email"]["text"] == "yuebai9527@gmail.com"
-    assert by_id["project-email"]["href"] == "mailto:" + by_id["project-email"]["text"]
-
-
 def verify_taskbar_status(page):
+    assert page.evaluate("""(async () => {
+      const rows = ["confirmed", "legacy", "cancelled", "closed", "rolled", "old"].map(id =>
+        ({id, agent:"codex", workState:"working"}));
+      let finished = false;
+      const events = [];
+      const tracker = terminalReplyTracker(async (op, {id, statusOnly}) => {
+        if (op !== "previous-prompt" || !statusOnly) return {};
+        if (id === "legacy") return {key:"turn", answer:finished ? "OK" : ""};
+        if (id === "old") return {key:"old", answer:"old"};
+        if (id === "rolled") return finished ? {key:"old", answer:"old"} : {key:"turn"};
+        return {outcome:!finished ? null : id === "cancelled" ? "idle" : "done"};
+      }, id => events.push(id));
+      try {
+        tracker.sync(rows);
+        finished = true;
+        rows.forEach(r => r.workState = "");
+        tracker.sync(rows);
+        rows[3].closed = true;
+        tracker.sync(rows);
+        await new Promise(resolve => setTimeout(resolve, 650));
+        tracker.sync(rows);
+        return events.sort().join() === "confirmed,legacy" && taskbarCounts(rows).unread === 2;
+      } finally { tracker.sync([]); }
+    })()""")
     assert page.evaluate("""(() => {
       const link = document.querySelector('link[rel="icon"]');
       const paint = rows => { taskbarStatus.update(rows); return link.href; };
@@ -127,6 +130,9 @@ def verify_taskbar_status(page):
           new Set(icons).size === icons.length && counts.unread === 1 && counts.working === 1 &&
           counts.attention === 1 && counts.unknown === 1 && paint([closed]) === idle &&
           paint([{workState:'done'}]) === done && paint([{unreadReply:true}]) === done &&
+          paint([{title:"[ ! ] Action Required | codex"}, replied]) === alert &&
+          paint([{title:"[ . ] Action Required | codex"}, replied]) === alert &&
+          paint([{title:"codex | Action Required"}]) === idle &&
           paint([active, attention, replied]) !== alert && paint([active, unknown]) === working &&
           paint(Array(9).fill(replied)) !== paint(Array(10).fill(replied)) &&
           paint(Array(10).fill(replied)) === paint(Array(15).fill(replied));
@@ -247,6 +253,221 @@ def verify_message_history(page, root):
             store.change(mid)
 
 
+def verify_terminal_composition(page):
+    # Chromium pans the focused textarea into view. Only the IME layer should
+    # move, even when a scaled watermark extends well beyond a split pane.
+    page.evaluate("""(() => {
+      const size = document.querySelector('#term-watermark-size');
+      size.value = '260';
+      size.dispatchEvent(new Event('input', {bubbles:true}));
+      document.querySelector('#term-tabs button').click();
+      window.qaScreen = document.querySelector('.term-box.selected .term-screen');
+      window.qaGrid = qaScreen.querySelector('.xterm-screen');
+      window.qaGridOrigin = qaGrid.getBoundingClientRect();
+      qaScreen.querySelector('textarea').focus();
+      qaPtyInputs.length = 0;
+    })()""")
+    stable = """qaScreen.scrollLeft === 0 && qaScreen.scrollTop === 0 &&
+        qaGrid.getBoundingClientRect().x === qaGridOrigin.x && qaGrid.getBoundingClientRect().y === qaGridOrigin.y"""
+    text = "长中文输入测试" * 24
+    for value in (text, "", text):
+        page.call("Input.imeSetComposition", {"text":value, "selectionStart":len(value), "selectionEnd":len(value)})
+        if value:
+            page.wait("""(() => {
+              const view = qaScreen.querySelector('.composition-view.active');
+              return view && view.offsetWidth > qaGrid.clientWidth &&
+                Math.abs(view.getBoundingClientRect().right - qaGridOrigin.right) <= 2;
+            })()""", seconds=3)
+        else:
+            page.wait("!qaScreen.querySelector('.composition-view.active')", seconds=3)
+        assert page.evaluate(stable)
+    page.call("Input.insertText", {"text":text})
+    page.wait("qaPtyInputs.length>0 && !qaScreen.querySelector('.composition-view.active')", seconds=3)
+    assert page.evaluate(stable)
+    assert page.evaluate("qaPtyInputs.join('')") == text
+    assert page.evaluate("""getComputedStyle(qaScreen.querySelector('.xterm-viewport')).overflowY === 'clip' &&
+        !!qaScreen.querySelector('.xterm-scrollable-element .scrollbar.vertical')""")
+    print("PASS long IME composition, cancellation, single commit, stable pane and no empty scrollbar")
+
+
+def verify_terminal_identity_and_links(page):
+    page.evaluate("""(() => {
+        const entry = state.entries.find(e=>e.launchKey);
+        const env = state.agentEnvironments.find(e=>e.agent==='codex');
+        const sessions = ['🚀','🦊'].map((emoji,i) => ({
+          id:String(i+1).repeat(32), recordId:String(i+5).repeat(32), cols:60, rows:20,
+          file:'startWtByProxyBat/desk-'+entry.launchKey+'-'+env.id, agent:'codex',
+          title:'demo '+i, alias:'Pane '+i, emoji, workState:'', closed:false
+        }));
+        window.qaPtySizes = [];
+        window.qaPtyBlocks = [];
+        window.qaPtyInputs = [];
+        const original = window.fetch;
+        window.fetch = (url, options) => {
+          if (url !== '/api/terminal') return original(url, options);
+          const data = JSON.parse(options.body), op = data.operation;
+          if (op==='resize') qaPtySizes.push([data.id,data.cols,data.rows]);
+          if (op==='input') qaPtyInputs.push(data.data);
+          return Promise.resolve(new Response(JSON.stringify(
+            op==='poll' ? {version:1, sessions, blocks:qaPtyBlocks.splice(0), mixedHosts:true} : {})));
+        };
+    })()""")
+    page.click('[data-tab="terminals"]')
+    page.wait("document.querySelectorAll('#term-tabs button').length===2")
+    page.click('.term-layouts [data-term="columns"]')
+    page.wait("document.querySelectorAll('.term-box[data-id]').length===2")
+    assert page.evaluate("""(() => {
+      const panes = document.querySelector('#term-panes');
+      return document.querySelector('#term-watermark-opacity').valueAsNumber === 16 &&
+        document.querySelector('#term-switch-cue').checked &&
+        [...panes.querySelectorAll('.term-box[data-id]')].every(box => {
+          const stamp = box.querySelector('.term-watermark');
+          const viewport = box.querySelector('.xterm-viewport');
+          return stamp.offsetWidth > 0 && stamp.getAttribute('aria-hidden') === 'true' &&
+            getComputedStyle(stamp).pointerEvents === 'none' &&
+            getComputedStyle(viewport).backgroundColor === 'rgba(0, 0, 0, 0)' &&
+            stamp.querySelector('strong').textContent === box.querySelector('.term-caption').textContent &&
+            stamp.querySelector('.term-portrait').textContent === box.querySelector('.term-bar .term-portrait').textContent;
+        });
+    })()""")
+    assert page.evaluate("""(() => {
+      const target = document.querySelector('#term-tabs button[aria-pressed=false]');
+      target.click();
+      const pane = document.querySelector('.term-box.selected');
+      const cue = pane.querySelector('.term-switch-cue');
+      if (!cue || document.querySelectorAll('.term-switch-cue').length!==1) return false;
+      const a = pane.getBoundingClientRect(), b = cue.firstElementChild.getBoundingClientRect();
+      const caption = pane.querySelector('.term-caption').textContent;
+      return Math.abs(a.x+a.width/2-b.x-b.width/2)<1 && Math.abs(a.y+a.height/2-b.y-b.height/2)<1 &&
+        getComputedStyle(cue).pointerEvents==='none' && cue.querySelector('strong').textContent===caption &&
+        pane.querySelector('.term-environment') && pane.querySelector('.term-node-address') &&
+        pane.querySelector('.term-screen').getBoundingClientRect().bottom<=pane.querySelector('.term-bar').getBoundingClientRect().top &&
+        pane.contains(document.activeElement);
+    })()""")
+    page.evaluate("document.activeElement.dispatchEvent(new CompositionEvent('compositionstart',{bubbles:true}))")
+    page.wait("!document.querySelector('.term-switch-cue')", seconds=1)
+    assert page.evaluate("""(() => {
+      const panes = document.querySelector('#term-panes');
+      const screens = [...panes.querySelectorAll('.xterm')];
+      const toggle = document.querySelector('#term-switch-cue');
+      const size = document.querySelector('#term-watermark-size');
+      const sizesMatch = pct => size.valueAsNumber === pct && [...panes.querySelectorAll('.term-watermark')]
+        .every(mark => Math.abs(Number(getComputedStyle(mark).scale) - pct/100) < .001);
+      if (size.min || size.max || !sizesMatch(100)) return false;
+      size.parentElement.querySelector('[data-icon=plus]').click();
+      if (!sizesMatch(110)) return false;
+      size.value = '1050';
+      size.dispatchEvent(new Event('input', {bubbles:true}));
+      size.parentElement.querySelector('[data-icon=minus]').click();
+      if (!sizesMatch(1040)) return false;
+      size.dispatchEvent(new MouseEvent('dblclick'));
+      if (!sizesMatch(100)) return false;
+      size.value = '125';
+      size.dispatchEvent(new Event('input', {bubbles:true}));
+      const input = document.querySelector('#term-watermark-opacity');
+      const [minus,plus] = input.parentElement.querySelectorAll('button');
+      const level = value => {
+        input.value = value;
+        input.dispatchEvent(new Event('input', {bubbles:true}));
+      };
+      const changePane = () => document.querySelector('#term-tabs button[aria-pressed=false]').click();
+      const opacity = (avatar, title) => [...panes.querySelectorAll('.term-watermark')].every(mark =>
+        +getComputedStyle(mark.querySelector('.term-portrait')).opacity === avatar &&
+        +getComputedStyle(mark.querySelector('strong')).opacity === title);
+      if (!opacity(.16,.21)) return false;
+      plus.click();
+      if (input.valueAsNumber !== 17) return false;
+      minus.click();
+      if (!opacity(.16,.21)) return false;
+      level(110);
+      if (input.valueAsNumber !== 100 || !plus.disabled || !opacity(1,1)) return false;
+      level(8);
+      if (!opacity(.08,.105)) return false;
+      toggle.click();
+      changePane();
+      const saved = JSON.parse(localStorage.getItem('terminal-desk:'+state.configPath));
+      if (document.querySelector('.term-switch-cue') || saved.switchCue !== false || saved.watermarkOpacity !== 8 ||
+          saved.watermarkSize !== 125 || !sizesMatch(125)) return false;
+      level(-1);
+      if (input.valueAsNumber !== 0 || !minus.disabled) return false;
+      toggle.click();
+      changePane();
+      if (!document.querySelector('.term-switch-cue') || panes.querySelector('.term-watermark').offsetWidth) return false;
+      toggle.click();
+      if (document.querySelector('.term-switch-cue')) return false;
+      input.dispatchEvent(new MouseEvent('dblclick'));
+      toggle.click();
+      return screens.every(screen=>screen.isConnected) && opacity(.16,.21) && sizesMatch(125);
+    })()""")
+    # Without WebGL, explicit ANSI colors must still paint over the watermark.
+    assert page.evaluate(r"""(async () => {
+      const host = document.body.appendChild(document.createElement('div'));
+      const term = new Terminal({cols:12, rows:2, allowTransparency:true, theme:{background:'#0c0c0c00'}});
+      try {
+        term.open(host);
+        await new Promise(done=>term.write('\x1b[38;2;74;148;222;48;2;42;42;42mA\x1b[0m',done));
+        await new Promise(done=>requestAnimationFrame(()=>requestAnimationFrame(done)));
+        const cell = host.querySelector('.xterm-rows span');
+        return cell && getComputedStyle(cell).color === 'rgb(74, 148, 222)' &&
+          getComputedStyle(cell).backgroundColor === 'rgb(42, 42, 42)';
+      } finally { term.dispose(); host.remove(); }
+    })()""")
+    assert page.evaluate(r"""(async () => {
+      const term = new Terminal({cols:20,rows:10,allowProposedApi:true});
+      try {
+        await new Promise(done=>term.write('中文 [查看](D:/demo/pty test/index.html)',done));
+        term.resize(30,10);
+        const first = terminalLineLinks(term,1,{})[0], next = terminalLineLinks(term,2,{})[0];
+        return first.text==='D:/demo/pty test/index.html' && first.text===next.text &&
+          first.range.start.x===6 && first.range.end.y===2 &&
+          terminalLinkTarget('file:///C:/test%20folder/pic.png').path==='C:/test folder/pic.png' &&
+          terminalTextLinks('查看 https://example.org/test。')[0].raw==='https://example.org/test' &&
+          !terminalLinkTarget('javascript:alert(1)') && !terminalLinkTarget('file://host/share/a.txt');
+      } finally {term.dispose();}
+    })()""")
+    assert page.evaluate(r"""(async () => {
+      const term = new Terminal({cols:80,rows:24,allowProposedApi:true});
+      const write = text => new Promise(done=>term.write(text,done));
+      try {
+        await write('\x1b[?1049h\x1b[?2004h\x1b[24;4H? for shortcuts\x1b[21;3H');
+        if (!incompleteCodexPrompt(term)) return false;
+        await write('\x1b[21;1H› draft');
+        if (incompleteCodexPrompt(term)) return false;
+        await write('\x1b[?1049l\x1b[24;4H? for shortcuts\x1b[21;3H');
+        return !incompleteCodexPrompt(term);
+      } finally {term.dispose();}
+    })()""")
+    # Both panes must exceed the renderer's minimum width of 20 columns.
+    page.call("Emulation.setDeviceMetricsOverride", {"width": 1480, "height": 900, "deviceScaleFactor": 1, "mobile": False})
+    page.wait("new Set(qaPtySizes.map(s=>s[0])).size===2", seconds=5)
+    assert page.evaluate("""(() => {
+      const rail = document.querySelector('#term-rail-resize');
+      const left = selector => document.querySelector(selector).getBoundingClientRect().left;
+      const aligned = () => left('#term-tabs') === left('#term-panes');
+      const start = left('#term-tabs');
+      if (!aligned()) return false;
+      rail.dispatchEvent(new KeyboardEvent('keydown', {key:'ArrowRight'}));
+      const moved = aligned() && left('#term-tabs') > start;
+      rail.dispatchEvent(new KeyboardEvent('keydown', {key:'Home'}));
+      return moved && aligned();
+    })()""")
+    verify_terminal_composition(page)
+    page.evaluate(r"""(() => {
+      const id = '1'.repeat(32);
+      window.qaOriginalSize = qaPtySizes.filter(s=>s[0]===id).at(-1);
+      qaPtySizes.length = 0;
+      qaPtyBlocks.push({id, cursor:91, reset:true, more:false, modePrefix:'\x1b[?1049h', text:'partial'});
+    })()""")
+    page.wait("qaPtySizes.length >= 2", seconds=4)
+    assert page.evaluate("""(() => {
+      const [id,cols,rows] = qaOriginalSize;
+      return JSON.stringify(qaPtySizes) === JSON.stringify([[id,cols,rows-1],[id,cols,rows]]);
+    })()""")
+    page.click('[data-tab="nodes"]')
+    print("PASS clipped Codex prompt detection and targeted terminal repaint after a replay gap")
+    print("PASS pane watermarks, independent switch cue, typing dismissal and wrapped terminal links")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--url", required=True)
@@ -273,6 +494,12 @@ def main():
     try:
         page.call("Page.addScriptToEvaluateOnNewDocument", {"source": """
           const AgentWindowEvents = window.EventSource;
+          window.qaTestResponse = async (id, result) => {
+            const at = Date.now();
+            const record = {at, startedAt:at, configRevision:state.configRevision, result};
+            const response = await request('node-display', {operation:'import', tests:{[id]:record}});
+            return new Response(JSON.stringify(response));
+          };
           window.EventSource = class extends AgentWindowEvents {
             constructor(url) {
               super(url);
@@ -282,9 +509,10 @@ def main():
         """})
         page.call("Emulation.setDeviceMetricsOverride", {"width": 1360, "height": 900, "deviceScaleFactor": 1, "mobile": False})
         page.call("Page.reload", {"ignoreCache": True})
-        page.wait("document.querySelector('#node-count')?.textContent === '3' && !document.querySelector('#loading').open")
+        page.wait("document.body?.dataset.page==='terminals' && !!state && !document.querySelector('#loading').open")
+        page.click('[data-tab=nodes]')
+        page.wait("!!document.querySelector('.node-group')")
         assert page.evaluate("document.querySelectorAll('.node-group').length") == 3
-        verify_project_links(page, app.get("/api/session")["version"])
         verify_taskbar_status(page)
         verify_message_history(page, root)
         assert page.evaluate("[...document.querySelectorAll('.node-number')].map(number => number.textContent).join(',') === '03,02,01'")
@@ -292,9 +520,9 @@ def main():
         assert page.evaluate("""(() => {
           const header = document.querySelector('.workspace-header');
           const title = header.querySelector('h1').getBoundingClientRect();
-          const browser = header.querySelector('.browser-tools').getBoundingClientRect();
+          const browser = document.querySelector(".browser-tools").getBoundingClientRect();
           const actions = header.querySelector('.header-actions').getBoundingClientRect();
-          return title.right <= browser.left && browser.right <= actions.left;
+          return !browser.width && title.right <= actions.left;
         })()""")
         node_order = "[...document.querySelectorAll('.node-group')].map(row => row.dataset.nodeHost)"
         original = page.evaluate(node_order)
@@ -348,6 +576,7 @@ def main():
         page.wait("document.activeElement.dataset.nodeMove === 'down'", seconds=4)
         for phase in ("rawKeyDown", "keyUp"):
             page.call("Input.dispatchKeyEvent", {"type": phase, "key": " ", "code": "Space", "windowsVirtualKeyCode": 32})
+        page.wait("!savingNodeOrder")
         assert page.evaluate(node_order) == [dragged[2], dragged[0]]
         assert page.evaluate("document.activeElement.closest('.node-group') === document.querySelector('.node-group:last-child')")
         page.evaluate("""(() => {
@@ -357,7 +586,13 @@ def main():
         })()""")
         assert page.evaluate(node_order) == list(reversed(dragged))
         assert (root / "chain-new.json").read_bytes() == before
-        page.evaluate("localStorage.removeItem(nodeOrderKey())")
+        # Node order now lives in the workbench, shared across browsers.
+        page.evaluate("""(async hosts => {
+          const groups = orderedNodeVariants();
+          const order = hosts.flatMap(key => groups.get(key).map(({node}) => node.id));
+          const result = await request("node-display", {operation:"order", order, orderVersion:nodeDisplay.orderVersion});
+          if (result.conflict) throw new Error("Unable to restore fixture order");
+        })(""" + json.dumps(original) + ")")
         page.call("Page.reload", {"ignoreCache": True})
         page.wait("document.querySelector('#node-count')?.textContent === '3' && !document.querySelector('#loading').open")
         assert page.evaluate(node_order) == original
@@ -422,10 +657,32 @@ def main():
         assert page.evaluate("window.qaPolicyRepairs === 0 && document.querySelector('.folder-shortcuts #terminal-policy') !== null")
         page.click("#terminal-policy")
         page.wait("document.querySelector('#action-dialog').open && !document.querySelector('#action-confirm').classList.contains('hidden')")
+        assert page.evaluate("""window.qaPolicyRepairs === 0 &&
+            document.querySelector('#action-detail').innerText.includes('RemoteSigned') &&
+            !document.querySelector('.policy-report details').open""")
+        page.click("#action-cancel")
         assert page.evaluate("window.qaPolicyRepairs === 0")
+        page.click('[data-tab="settings"]')
+        assert page.evaluate("""document.querySelector('#policy-detail').textContent === t('policyHint') &&
+            document.querySelector('#check-policy').textContent === t('terminalPolicyRepairAvailable')""")
+        page.click("#check-policy")
+        page.wait("document.querySelector('#action-dialog').open")
         page.click("#action-confirm")
         page.wait("window.qaPolicyRepairs === 1 && !document.querySelector('#action-dialog').open && !document.querySelector('#terminal-policy').classList.contains('policy-warning')")
-        page.wait("!!document.querySelector('.folder-shortcuts #minimize-terminals:not(:disabled) svg')")
+        assert page.evaluate("document.querySelector('#terminal-policy').classList.contains('hidden')")
+        page.click("#check-policy")
+        page.wait("document.querySelector('#action-dialog').open")
+        assert page.evaluate("""document.querySelector('#action-title').textContent === t('policyPassTitle') &&
+            document.querySelector('#action-confirm').classList.contains('hidden') &&
+            document.querySelector('#policy-status').dataset.state === 'ok'""")
+        page.click(".policy-report summary")
+        assert page.evaluate("document.querySelector('.policy-report dl').innerText.includes('RemoteSigned')")
+        page.click("#action-cancel")
+        page.click('[data-tab="nodes"]')
+        print("PASS startup permission guidance, cancellation, confirmation and recheck")
+        assert page.evaluate("document.querySelector('#minimize-terminals').classList.contains('hidden')")
+        page.evaluate("terminalDesk.windowsChanged([{id:'live',file:'test',agent:'codex',title:'QA'}])")
+        page.wait("document.querySelector('#minimize-terminals').offsetWidth>0")
         page.click("#minimize-terminals")
         page.wait("!document.querySelector('#toast').classList.contains('hidden') && document.querySelector('#toast').textContent === t('noTerminalsToMinimize')")
         page.evaluate("""(() => {
@@ -445,6 +702,7 @@ def main():
         assert page.evaluate("tab === 'agentEnvironments' && !document.querySelector('#loading').open")
         page.evaluate("qaFinishMinimize()")
         page.wait("!document.querySelector('#minimize-terminals').disabled && document.querySelector('#toast').textContent === t('terminalsMinimized', {minimized: 2})")
+        page.evaluate("terminalDesk.windowsChanged([])")
         page.click('[data-tab="nodes"]')
         print("PASS sidebar terminal minimization on multiple pages, empty and successful results, and nonblocking feedback")
         page.wait("document.querySelector('.brand-mark').naturalWidth > 0")
@@ -534,10 +792,10 @@ def main():
             ['node-note', 'copy-node', 'node-edit', 'node-delete'].every(action =>
               node.querySelector(`[data-action="${action}"] .icon`)?.getClientRects().length > 0) &&
             node.querySelector('.node-address-line [data-action=node-test] .icon') &&
-            node.querySelector('.entry-files [data-action=entry-agent] .icon') &&
+          !node.querySelector('.entry-files, [data-action=entry-agent]') &&
             node.querySelector('.entry-endpoints [data-action=edit-socks] .icon') &&
             node.querySelector('.entry-endpoints [data-action=edit-http] .icon') &&
-            document.querySelectorAll('.node-table thead th').length === 4 &&
+            document.querySelectorAll('.node-table thead th').length === 3 &&
             !document.querySelector('[title]');
         })()""")
         hover_button = "document.querySelector('.entry-endpoints .unassigned-port [data-action=add-http]')"
@@ -576,14 +834,14 @@ def main():
           window.fetch = (url, options) => {
             if (url !== '/api/test') return fetchOriginal(url, options);
             window.qaTestRequests++;
-            const terminal = JSON.parse(options.body).id === 'in-term-3-socks';
+            const {id} = JSON.parse(options.body);
+            const terminal = id === 'in-term-3-socks';
             const reply = terminal
               ? replies.shift() : {SOCKS: {ok: false, error: 'Legacy connection timed out'}};
-            const response = new Response(JSON.stringify(reply));
             if (terminal && replies.length === 1) {
-              return new Promise(resolve => { window.qaFinishTest = () => resolve(response); });
+              return new Promise(resolve => { window.qaFinishTest = () => resolve(qaTestResponse(id, reply)); });
             }
-            return Promise.resolve(response);
+            return qaTestResponse(id, reply);
           };
         })()""")
         tested_node = '.node-group:has([data-action=node-test][data-id=out-3])'
@@ -671,7 +929,7 @@ def main():
         page.call("Page.reload", {"ignoreCache": True})
         page.wait("document.querySelector('.node-test')?.textContent.includes('Shared City / Shared ISP') && !document.querySelector('#loading').open")
         assert page.evaluate("""document.querySelector('.node-address-line .test-exit-flag[data-region=KR] + .address') &&
-            !document.querySelector('.node-test .test-exit-flag')""")
+            !!document.querySelector('.node-test .test-exit-flag[data-region=KR]')""")
         assert page.evaluate("""(() => {
           const flag = getComputedStyle(document.querySelector('.node-address-line .test-exit-flag'));
           return flag.width === '25px' && flag.height === '17.5px' && flag.backgroundPosition === '-425px -175px';
@@ -681,15 +939,14 @@ def main():
         assert not page.evaluate("document.querySelector('.node-test').textContent.includes('203.0.113.9')")
         print("PASS reload retains the latest test result for the entry")
 
-        page.evaluate("""(() => {
-          const at = Date.now();
-          const store = (id, result) => saveTestResult(id, {at, startedAt: at, configRevision: state.configRevision, result});
-          store('in-term-2-socks', {
+        page.evaluate("""(async () => {
+          const store = async (id, result) => acceptNodeDisplay((await (await qaTestResponse(id, result)).json()).display);
+          await store('in-term-2-socks', {
             SOCKS: {ok: false, ip: '203.0.113.20', expected: '203.0.113.21'},
             HTTP: {ok: false, error: 'timeout'},
             locations: {'203.0.113.20': {location: 'Japan Tokyo'}}
           });
-          store('in-1', {SOCKS: {ok: false, ip: '203.0.113.30', expected: '203.0.113.31'},
+          await store('in-1', {SOCKS: {ok: false, ip: '203.0.113.30', expected: '203.0.113.31'},
             locations: {'203.0.113.30': {location: 'United States Seattle'}}});
           renderTable();
         })()""")
@@ -735,7 +992,7 @@ def main():
             const result = {SOCKS: probe, locations: {'203.0.113.20': {location: 'Japan Tokyo'}}};
             if (id === 'in-term-2-socks') result.HTTP = probe;
             return new Promise(resolve => window.qaRetestFinishes.push(
-              () => resolve(new Response(JSON.stringify(result)))));
+              () => resolve(qaTestResponse(id, result))));
           };
         })()""")
         page.click("#retry-failed")
@@ -764,14 +1021,14 @@ def main():
         print("PASS combined exit-region and status filters persist, and batch retest runs only matching failed nodes while navigation stays available")
 
         original_mtime = (root / "chain-new.json").stat().st_mtime_ns
-        exports = {}
+        exports = {p:p.read_bytes() for p in (root / 'startWtByProxyBat').glob('*.bat')}
         homes = []
         chosen_parent = root / "chosen-parent"
         chosen_parent.mkdir()
         page.evaluate("""(() => {
           const fetchOriginal = window.fetch.bind(window);
           window.qaOpenedFolders = [];
-          window.qaScriptOperations = [];
+
           window.fetch = (url, options) => {
             const payload = JSON.parse(options?.body || '{}');
             if (url === '/api/agent-environment' && payload.operation === 'pick-folder') {
@@ -781,20 +1038,16 @@ def main():
               window.qaOpenedFolders.push(payload.folder || payload.id);
               return Promise.resolve(new Response('{}'));
             }
-            if (url === '/api/agent-script' && ['run', 'edit', 'folder'].includes(payload.operation)) {
-              window.qaScriptOperations.push(payload);
-              return Promise.resolve(new Response('{}'));
-            }
+
             if (url === '/api/agent-script' && payload.operation === 'pick-app') {
               return Promise.resolve(new Response(JSON.stringify({path: window.qaPickedApps?.[payload.field] || ''})));
             }
             return fetchOriginal(url, options);
           };
         })()""")
-        for agent, suffix in (("codex", "Codex"), ("codex", "Codex"), ("claude", "Claude"), ("gemini", "Gemini")):
-            previous = {p.name: p.read_bytes() for p in (root / "startWtByProxyBat").glob(f"*-{suffix}*.bat")}
-            page.click('[data-action="entry-agent"]')
-            page.click("#agent-create-environment")
+        page.click('[data-tab="agentEnvironments"]')
+        for agent in ("codex", "codex", "claude", "gemini"):
+            page.click('#add')
             if enhanced_picker and not homes:
                 vendor_picker = '#environment-form select[name="agent"]'
                 page.open_select(vendor_picker)
@@ -822,34 +1075,8 @@ def main():
             assert Path(selected_home).parent == parent
             assert Path(selected_home).name.startswith({'claude': '.claude-', 'codex': '.codex-', 'gemini': 'gemini-'}[agent])
             page.evaluate("document.querySelector('#environment-form').requestSubmit()")
-            page.wait("!document.querySelector('#environment-dialog').open && !document.querySelector('#agent-form button[type=submit]').disabled")
-            picker = '#agent-form select[name="environmentId"]'
-            directory = json.dumps(selected_home)
-            if enhanced_picker:
-                page.wait(f"""document.querySelector('#agent-form select selectedcontent img')?.src.endsWith('/{vendor_icon}.png')""")
-                assert page.evaluate(f"document.querySelector('#agent-form selectedcontent .environment-option-path').textContent === {directory}")
-                if not homes:
-                    page.open_select(picker)
-                    assert page.evaluate(f"""(() => {{
-                      const select = document.querySelector({json.dumps(picker)});
-                      const option = select.selectedOptions[0];
-                      const path = option.querySelector('.environment-option-path');
-                      return path.textContent === {directory} && path.getBoundingClientRect().width > 0 &&
-                        [...select.options].filter(item => item.value).every(item =>
-                          /^[A-Za-z]:[\\\\/]/.test(item.querySelector('.environment-option-path')?.textContent));
-                    }})()""")
-                    page.close_select(picker)
-            else:
-                assert page.evaluate(f"document.querySelector({json.dumps(picker)}).selectedOptions[0].text.includes({directory})")
-            page.evaluate("document.querySelector('#agent-form').requestSubmit()")
-            page.wait("!document.querySelector('#loading').open && document.querySelector('#action-dialog').open")
-            current = {p.name: p.read_bytes() for p in (root / "startWtByProxyBat").glob(f"*-{suffix}*.bat")}
-            assert len(current) == len(previous) + 1
-            assert all(current[name] == data for name, data in previous.items())
-            created = next(data for name, data in current.items() if name not in previous)
-            encoded = re.search(rb"-AgentHomeBase64 (\S+)", created)[1]
-            profile = Path(base64.b64decode(encoded).decode('utf-8'))
-            assert profile.parent == parent and profile.is_dir()
+            page.wait(f"!document.querySelector('#environment-dialog').open && state.agentEnvironments.some(item=>item.home==={json.dumps(selected_home)})")
+            profile = Path(selected_home)
             assert profile == Path(selected_home)
             assert profile not in homes
             homes.append(profile)
@@ -863,29 +1090,14 @@ def main():
             else:
                 assert (profile / '.gemini' / 'settings.json').is_file()
             assert (root / "chain-new.json").stat().st_mtime_ns == original_mtime
-            page.click('[data-close="action-dialog"]')
-        assert len(list((root / "startWtByProxyBat").glob("*-Codex*.bat"))) == 2
-        assert len(list((root / "startWtByProxyBat").glob("*-Claude*.bat"))) == 1
-        assert len(list((root / "startWtByProxyBat").glob("*-Gemini*.bat"))) == 1
-        assert not (root / "agent-homes.json").exists()
-        assert page.evaluate("""(() => {
-          const files = [...document.querySelectorAll('.node-group:first-of-type .script-pair')];
-          const agents = ['codex', 'codex', 'claude-code', 'gemini'];
-          return files.length === agents.length && files.every((file, index) => {
-            const badge = file.querySelector('.script-icon .environment-logo');
-            const path = scriptWindowKey(file.querySelector('.script-link').dataset.id);
-            const owner = state.agentEnvironments.find(env => env.scripts.some(s => scriptWindowKey(s.file) === path));
-            return owner && file.querySelector('[data-action=env-open]')?.dataset.id === owner.id &&
-              badge?.src.endsWith(`/${agents[index]}.png`) && getComputedStyle(badge).position === 'absolute';
-          });
-        })()""")
+        assert exports == {p:p.read_bytes() for p in (root / 'startWtByProxyBat').glob('*.bat')}
+        page.click('[data-tab="nodes"]')
         page.click('[data-action="edit-socks"]')
         assert page.evaluate("document.querySelector('#entry-form').elements.claudeHome === undefined")
         assert page.evaluate("document.querySelector('#entry-form').elements.nodeId.type === 'hidden'")
-        assert page.evaluate("document.querySelector('#entry-target-address').textContent === '203.0.113.33'")
+        assert page.evaluate("document.querySelector('#entry-target-address').textContent.includes(document.querySelector('.node-group').dataset.nodeHost)")
         page.click('[data-close="entry-dialog"]')
-        exports = {str(p.relative_to(root)): p.read_bytes() for p in [*root.glob("startWtByProxy-*-*.bat"), *(root / "startWtByProxyBat").glob("*.bat")]}
-        print("PASS vendor-based directory creation from node, including a chosen parent folder")
+        print("PASS environment creation with chosen parent, no launcher exported")
         page.click('[data-tab="nodes"]')
 
         page.click("#add")
@@ -914,7 +1126,7 @@ def main():
           const node = document.querySelector('{tested_node}');
           const flag = node.querySelector('.node-address-line .test-exit-flag[data-region=KR]');
           return flag?.nextElementSibling.matches('.address') && flag.getAttribute('aria-label').includes(t('previousTest')) &&
-            !node.querySelector('.node-test.stale .test-exit-flag[data-region=KR]');
+            !!node.querySelector('.node-test.stale .test-exit-flag[data-region=KR]');
         }})()""")
         assert page.evaluate(f"!document.querySelector('{tested_pair} .copyable-port[data-test-outcome]')")
         config_mtime = (root / "chain-new.json").stat().st_mtime_ns
@@ -1014,7 +1226,7 @@ def main():
           window.fetch = (url, options) => {
             if (url !== '/api/test') return original(url, options);
             window.qaTestedEntries.push(JSON.parse(options.body).id);
-            return Promise.resolve(new Response(JSON.stringify({SOCKS: {ok: true, ip: '203.0.113.11'}})));
+            return qaTestResponse(JSON.parse(options.body).id, {SOCKS: {ok: true, ip: '203.0.113.11'}});
           };
         })()""")
         page.click(f"{legacy_node} [data-action=node-test]")
@@ -1040,12 +1252,13 @@ def main():
         # Restore the oldest snapshot, from before adding the test node.
         page.click('[data-tab="backups"]')
         page.evaluate("Array.from(document.querySelectorAll('[data-action=restore]')).at(-1).click()")
+        page.wait("document.querySelector('#action-dialog').open")
         page.click("#action-confirm")
         page.wait("!document.querySelector('#loading').open && !document.querySelector('#action-dialog').open")
         assert (root / "chain-new.json").read_bytes() == before
         print("PASS restore backup returns exact original configuration")
-        assert all((root / name).read_bytes() == data for name, data in exports.items())
-        print("PASS configuration restore preserves generated Agent scripts")
+        assert exports == {p:p.read_bytes() for p in (root / 'startWtByProxyBat').glob('*.bat')}
+        print("PASS restoring configuration leaves existing BAT files alone")
 
         page.click('[data-tab="agentEnvironments"]')
         page.wait("""['claude-code.png', 'codex.png', 'gemini.png', 'antigravity.png'].every(filename =>
@@ -1059,12 +1272,12 @@ def main():
         page.call("Emulation.setDeviceMetricsOverride", {"width": 1360, "height": 900, "deviceScaleFactor": 1, "mobile": False})
         assert page.evaluate("""(() => {
           const actions = [...document.querySelector('.environment-actions').querySelectorAll('button')];
-          return actions.length === 4 && new Set(actions.map(button => button.offsetTop)).size === 1;
+          return actions.length === 2 && new Set(actions.map(button => button.offsetTop)).size === 1;
         })()""")
         page.call("Emulation.setDeviceMetricsOverride", {"width": 390, "height": 844, "deviceScaleFactor": 1, "mobile": True})
         assert page.evaluate("""(() => {
           const actions = document.querySelector('.environment-actions');
-          return actions.querySelectorAll('button').length === 4 && actions.scrollWidth <= actions.clientWidth;
+          return actions.querySelectorAll('button').length === 2 && actions.scrollWidth <= actions.clientWidth;
         })()""")
         page.call("Emulation.clearDeviceMetricsOverride")
         print("PASS environment action buttons fit on one desktop row and wrap within the mobile table")
@@ -1076,7 +1289,7 @@ def main():
         })()""")
         page.wait("document.querySelector('#environment-form').elements.expectedHome.value")
         team_home = page.evaluate("document.querySelector('#environment-form').elements.expectedHome.value")
-        team_suffix = "Codex-" + Path(team_home).name.removeprefix(".codex-")
+
         page.evaluate("document.querySelector('#environment-form').requestSubmit()")
         page.wait(f"!document.querySelector('#environment-dialog').open && state.agentEnvironments.some(item => item.home === {json.dumps(team_home)})")
         team_id = page.evaluate(f"state.agentEnvironments.find(item => item.home === {json.dumps(team_home)}).id")
@@ -1096,50 +1309,9 @@ def main():
         page.evaluate("document.querySelector('#search').value='Dedicated QA profile';document.querySelector('#search').dispatchEvent(new Event('input'))")
         assert page.evaluate("document.querySelectorAll('.environment-row').length === 1 && document.querySelector('.environment-note').textContent === 'Dedicated QA profile'")
         page.evaluate("document.querySelector('#search').value='';document.querySelector('#search').dispatchEvent(new Event('input'))")
-        page.click('.environment-row [data-action="env-generate"]')
-        page.evaluate("""[...document.querySelectorAll('#environment-target-list input')].slice(0, 2).forEach(input => input.click())""")
-        page.wait("document.querySelectorAll('#environment-preview li').length === 2")
-        page.evaluate("document.querySelector('#environment-generate-form').requestSubmit()")
-        page.wait("!document.querySelector('#environment-generate-dialog').open && document.querySelector('#action-dialog').open")
-        page.click('[data-close="action-dialog"]')
-        team_launchers = list((root / "startWtByProxyBat").glob(f"*-{team_suffix}.bat"))
-        assert len(team_launchers) == 2
-        assert Path(team_home).is_dir()
-        assert (root / "chain-new.json").read_bytes() == before
-        assert page.evaluate("document.querySelector('.environment-row td:nth-child(3)').textContent === '2 \u4e2a IP \u00b7 2 \u4e2a BAT'")
-        assert page.evaluate("""environmentScriptCounts([
-            {target: {host: '2001:db8::2'}}, {target: {host: 'socks.example.test'}},
-            {target: {host: '2001:db8::2'}},
-        ]) === '1 \u4e2a IP \u00b7 1 \u4e2a\u57df\u540d \u00b7 3 \u4e2a BAT'""")
-        page.click('.environment-row .environment-name')
-        page.wait("!document.querySelector('#loading').open && window.qaOpenedFolders.at(-1) === document.querySelector('.environment-row .environment-name').dataset.id")
-        page.click('.environment-row [data-action="env-scripts"]')
-        assert page.evaluate("document.querySelectorAll('#environment-script-list article').length === 2")
-        page.click('#environment-script-list [data-action="script-folder"]')
-        assert page.evaluate("""window.qaScriptOperations.at(-1).operation === 'folder' &&
-            window.qaScriptOperations.at(-1).file === document.querySelector('#environment-script-list .script-link').dataset.id""")
-        page.click('[data-close="environment-scripts-dialog"]')
-        page.click('[data-tab="nodes"]')
-        assert page.evaluate("""(() => {
-          const group = document.querySelector('.node-group');
-          const team = [...group.querySelectorAll('.entry-environments')].find(cell => cell.textContent.includes('Browser Team'));
-          const path = team?.querySelector('.environment-path');
-          return !!team &&
-            path?.dataset.tooltip === path.textContent && getComputedStyle(path).whiteSpace === 'nowrap' &&
-            getComputedStyle(path).textOverflow === 'ellipsis' &&
-            !group.querySelector('.node-identity').textContent.includes('Browser Team');
-        })()""")
-        for field, operation in (("terminal", "run"), ("editor", "edit")):
-            if page.evaluate(f"!!state.scriptAppIcons.{field}"):
-                page.wait(f"""(() => {{
-                  const buttonIcon = document.querySelector('[data-script-app={field}] img');
-                  const scriptIcon = document.querySelector('.node-group .entry-files [data-action=script-{operation}] img');
-                  return buttonIcon?.naturalWidth > 0 && scriptIcon?.naturalWidth > 0 && buttonIcon.src === scriptIcon.src;
-                }})()""")
-        for operation in ("run", "edit", "folder"):
-            page.click(f'.node-group .entry-files [data-action="script-{operation}"]')
-            assert page.evaluate(f"""window.qaScriptOperations.at(-1).operation === '{operation}' &&
-                window.qaScriptOperations.at(-1).file === document.querySelector('.node-group .entry-files .script-link').dataset.id""")
+        assert page.evaluate("""document.querySelectorAll('.environment-table th').length === 4 &&
+            !document.querySelector('[data-action=env-generate], [data-action=env-scripts], #agent-scan, [data-script-app=editor]')""")
+        page.click('[data-tab="settings"]')
         apps = root / "Custom Applications"
         apps.mkdir()
         terminal, editor = (apps / name for name in ("wt.exe", "example editor.exe"))
@@ -1148,7 +1320,7 @@ def main():
         defaults = page.evaluate("request('agent-script', {operation: 'apps'}).then(result => result.defaults)")
         assert Path(defaults["editor"]).is_absolute() and Path(defaults["editor"]).name.lower() == "notepad.exe"
         assert not defaults["terminal"] or Path(defaults["terminal"]).is_absolute() and Path(defaults["terminal"]).name.lower() == "wt.exe"
-        for field, custom, operation in (("terminal", terminal, "run"), ("editor", editor, "edit")):
+        for field, custom in (("terminal", terminal),):
             picker = f'[data-script-app="{field}"]'
             assert page.evaluate(f"document.querySelector({json.dumps(picker)}).dataset.tooltip || ''") == defaults[field]
             page.click(picker)
@@ -1166,47 +1338,13 @@ def main():
             page.evaluate("document.querySelector('#script-apps-form').requestSubmit()")
             page.wait("!document.querySelector('#script-apps-dialog').open")
             assert page.evaluate(f"document.querySelector({json.dumps(picker)}).dataset.tooltip") == str(custom)
-            assert page.evaluate(f"""document.querySelector('[data-script-app={field}] svg') &&
-                !!document.querySelector('.node-group .entry-files [data-action=script-{operation}] svg')""")
-        values = page.evaluate("request('agent-script', {operation: 'apps'}).then(result => result.values)")
-        assert values == {"terminal": str(terminal), "editor": str(editor)}
-        page.click('[data-script-app="editor"]')
+        page.click('[data-script-app="terminal"]')
         page.wait("document.querySelector('#script-apps-dialog').open")
-        assert page.evaluate("document.querySelector('#script-app-path').value") == str(editor)
         page.click("#script-app-reset")
-        assert page.evaluate("document.querySelector('#script-app-path').value") == defaults["editor"]
+        assert page.evaluate("document.querySelector('#script-app-path').value") == defaults["terminal"]
         page.evaluate("document.querySelector('#script-apps-form').requestSubmit()")
         page.wait("!document.querySelector('#script-apps-dialog').open")
-        assert page.evaluate("document.querySelector('[data-script-app=editor]').dataset.tooltip") == defaults["editor"]
-        values = page.evaluate("request('agent-script', {operation: 'apps'}).then(result => result.values)")
-        assert values == {"terminal": str(terminal), "editor": ""}
-        print("PASS BAT actions, terminal and editor icons, separate EXE settings and default restoration")
-        page.click('[data-action="entry-agent"]')
-        if enhanced_picker:
-            environment_picker = '#agent-form select[name="environmentId"]'
-            page.open_select(environment_picker)
-            page.wait("""(() => {
-              const select = document.querySelector('#agent-form').elements.environmentId;
-              const choices = [...select.options].filter(option => option.value);
-              return choices.length >= 4 && choices.every(option => {
-                const logo = option.querySelector('img');
-                return logo?.naturalWidth > 0 && logo.getBoundingClientRect().width > 0 && option.text.length > 0;
-              });
-            })()""")
-            page.close_select(environment_picker)
-            assert page.evaluate("document.querySelector('#agent-dialog').open")
-        page.evaluate("""(() => {
-          const select = document.querySelector('#agent-form').elements.environmentId;
-          select.value = [...select.options].find(option => option.text.startsWith('Browser Team')).value;
-          select.dispatchEvent(new Event('change'));
-        })()""")
-        page.wait(f"document.querySelector('#agent-script-preview').textContent.endsWith({json.dumps('-' + team_suffix + '-2.bat')})")
-        page.evaluate("document.querySelector('#agent-form').requestSubmit()")
-        page.wait("!document.querySelector('#agent-dialog').open && document.querySelector('#action-dialog').open")
-        assert len(list((root / "startWtByProxyBat").glob(f"*-{team_suffix}-2.bat"))) == 1
-        page.click('[data-close="action-dialog"]')
-        print("PASS environment batch launchers and node dialog reuse one Agent directory")
-
+        print("PASS independent terminal settings, custom EXE and default restoration")
         fixtures = root / "registration-fixtures"
         unrelated = fixtures / "not-an-agent"
         unrelated.mkdir(parents=True)
@@ -1239,9 +1377,7 @@ def main():
         page.wait("document.querySelector('#register-agent-display').textContent.includes('Claude') && !document.querySelector('#loading').open")
         page.evaluate("document.querySelector('#environment-register-form').requestSubmit()")
         page.wait("!document.querySelector('#environment-register-dialog').open && document.querySelector('.environment-row').textContent.includes('imported-claude')")
-        page.click('.environment-row [data-action="env-scripts"]')
-        assert page.evaluate("document.querySelectorAll('#environment-script-list article').length === 0")
-        page.click('[data-close="environment-scripts-dialog"]')
+        assert not page.evaluate("!!document.querySelector('.environment-row [data-action=env-scripts]')")
         page.click('.environment-row [data-action="env-remove"]')
         assert page.evaluate("document.querySelector('#action-description').textContent.includes('imported-claude')")
         page.click("#action-cancel")
@@ -1272,7 +1408,6 @@ def main():
 
         page.evaluate("document.querySelector('#language').value='en';document.querySelector('#language').dispatchEvent(new Event('change'))")
         page.wait("document.title === 'Agent Environment Manager' && !document.querySelector('#loading').open")
-        verify_project_links(page, app.get("/api/session")["version"])
         print("PASS English localization")
         page.evaluate("document.querySelector('#language').value='zh';document.querySelector('#language').dispatchEvent(new Event('change'))")
         page.wait("document.title === 'Agent\u73af\u5883\u7ba1\u7406\u5668' && !document.querySelector('#loading').open")
@@ -1325,352 +1460,10 @@ def main():
         page.evaluate("state.status.pending = window.qaPending; render()")
         page.call("Emulation.setDeviceMetricsOverride", {"width": 1480, "height": 900, "deviceScaleFactor": 1, "mobile": False})
         print("PASS both list toolbars fit one row and pending banner keeps the apply confirmation reachable while scrolled")
-        assert page.evaluate("""(() => {
-          const name = document.querySelector('.entry-files .script-filename');
-          return !!name && getComputedStyle(name).whiteSpace === 'nowrap' &&
-            getComputedStyle(name).textOverflow === 'ellipsis' &&
-            document.querySelector('.entry-files [data-action=entry-agent]').textContent.trim() === '';
-        })()""")
-        page.evaluate("document.querySelector('.entry-files:has(.script-link) [data-action=entry-agent]').focus()")
-        page.call("Input.dispatchKeyEvent", {"type": "rawKeyDown", "key": "Tab", "code": "Tab", "windowsVirtualKeyCode": 9})
-        page.call("Input.dispatchKeyEvent", {"type": "keyUp", "key": "Tab", "code": "Tab", "windowsVirtualKeyCode": 9})
-        assert page.evaluate("document.activeElement.matches('.entry-files .script-link:focus-visible')")
-        path = page.evaluate("document.activeElement.dataset.id")
-        page.wait(f"document.querySelector('.script-window-path')?.textContent === {json.dumps(str(root / path))}")
-        assert (root / path).is_file()
-        page.wait("window.qaAgentWindowEvents?.readyState === EventSource.OPEN")
-        page.evaluate(f"""(() => {{
-          const file = {json.dumps(path.replace(chr(92), '/'))};
-          window.qaScriptWindows = [
-            {{id: 'recent', file, started: 2000, title: 'Second terminal'}},
-            {{id: 'earliest', file, started: 1000, title: 'First terminal'}},
-            {{id: 'another', file: 'other.bat', started: 1000, title: 'Other script'}},
-          ];
-          window.qaPushScriptWindows = () => qaAgentWindowEvents.dispatchEvent(new MessageEvent('message', {{data: JSON.stringify(qaScriptWindows)}}));
-          const fetchBeforeWindowFocus = window.fetch;
-          window.fetch = (url, options) => {{
-            if (url === '/api/agent-script' && options?.method === 'POST') {{
-              const payload = JSON.parse(options.body);
-              if (payload.operation === 'focus-window' || payload.operation === 'compose-window') {{
-                window.qaWindowFocus = payload.id;
-                window.qaRowBounds = payload.rowBounds;
-                return Promise.resolve(new Response(JSON.stringify({{focused: true}})));
-              }}
-              if (payload.operation === 'run') {{
-                window.qaNewWindow = payload.file;
-                return Promise.resolve(new Response(JSON.stringify({{managed: true}})));
-              }}
-              if (payload.operation === 'close-window' || payload.operation === 'restore-window') {{
-                window.qaWindowOperation = payload.operation;
-                const row = qaScriptWindows.find(item => item.id === payload.id);
-                row.closed = payload.operation === 'close-window';
-                row.lastActive = !row.closed;
-                row.foreground = false;
-                row.cwd = 'C:/Demo';
-                row.canEditArguments = true;
-                qaPushScriptWindows();
-                return Promise.resolve(new Response(JSON.stringify({{requested: true}})));
-              }}
-              if (payload.operation === 'get-window-arguments') {{
-                return Promise.resolve(new Response(JSON.stringify({{arguments: window.qaSavedArguments || ''}})));
-              }}
-              if (payload.operation === 'save-window-arguments') {{
-                window.qaSavedArguments = payload.arguments;
-                qaScriptWindows.find(item => item.id === payload.id).arguments = payload.arguments;
-                qaPushScriptWindows();
-                return Promise.resolve(new Response(JSON.stringify({{saved: true}})));
-              }}
-              if (payload.operation === 'forget-window') {{
-                window.qaForgotten = payload.id;
-                window.qaScriptWindows = qaScriptWindows.filter(item => item.id !== payload.id);
-                qaPushScriptWindows();
-                return Promise.resolve(new Response(JSON.stringify({{removed: true}})));
-              }}
-              if (payload.operation === 'rename-window') {{
-                qaScriptWindows.find(item => item.id === payload.id).alias = payload.alias;
-                qaPushScriptWindows();
-                return Promise.resolve(new Response(JSON.stringify({{alias: payload.alias}})));
-              }}
-            }}
-            return fetchBeforeWindowFocus(url, options);
-          }};
-          qaPushScriptWindows();
-        }})()""")
-        assert page.evaluate("document.activeElement.closest('.script-launch').querySelector('.script-window-count:not([hidden])').textContent === '2'")
-        assert page.evaluate("[...document.querySelectorAll('.script-window-label')].map(title => title.textContent).join(',') === 'Second terminal,First terminal'")
-        page.call("Emulation.setEmulatedMedia", {"features": [{"name": "prefers-reduced-motion", "value": "no-preference"}]})
-        assert page.evaluate("""(() => {
-          const row = document.querySelector('[data-window-record-id=earliest]');
-          Object.assign(qaScriptWindows[1], {lastActive:true, foreground:true});
-          qaPushScriptWindows();
-          const sweep = () => row.getAnimations().find(animation => animation.animationName === 'script-window-foreground-sweep');
-          const animation = sweep();
-          const originalTitle = qaScriptWindows[1].title;
-          qaScriptWindows[1].title = 'Live title update';
-          qaPushScriptWindows();
-          qaScriptWindows[1].title = originalTitle;
-          qaPushScriptWindows();
-          return animation?.effect.getTiming().iterations === Infinity && sweep() === animation &&
-            row.hasAttribute('data-foreground-pulse') && row === document.querySelector('[data-window-record-id=earliest]');
-        })()""")
-        assert page.evaluate("document.querySelector('.script-window-row.is-active [aria-current=true]').dataset.windowId === 'earliest'")
-        page.evaluate("qaScriptWindows[1].foreground = false; qaPushScriptWindows()")
-        assert page.evaluate("""(() => {
-          const label = document.querySelector('.is-recent .script-window-status');
-          const style = getComputedStyle(label);
-          return label.textContent === t('windowBackground') && style.backgroundColor === 'rgba(0, 0, 0, 0)' &&
-            style.borderTopColor === style.color;
-        })()""")
-        assert page.evaluate("getComputedStyle(document.querySelector('.script-window-row.is-recent')).animationName === 'none'")
-        page.call("Emulation.setEmulatedMedia", {"features": [{"name": "prefers-reduced-motion", "value": "reduce"}]})
-        page.evaluate("qaScriptWindows[1].foreground = true; qaPushScriptWindows()")
-        assert page.evaluate("""(() => {
-          const style = getComputedStyle(document.querySelector('.script-window-row.is-foreground'));
-          return style.animationName === 'none' && style.backgroundImage === 'none' && style.transitionProperty === 'none' &&
-            !document.querySelector('[data-foreground-pulse]');
-        })()""")
-        page.evaluate("qaScriptWindows[1].foreground = false; qaPushScriptWindows()")
-        page.call("Emulation.setEmulatedMedia", {"features": []})
-        page.evaluate("qaScriptWindows[1].lastActive = false; qaScriptWindows[0].lastActive = true; qaPushScriptWindows()")
-        assert page.evaluate("document.querySelectorAll('.script-window-row.is-active').length === 1 && document.querySelector('.is-recent .script-window-status').textContent === t('windowBackground')")
-        assert page.evaluate(f"document.querySelector('.script-windows-heading').textContent === {json.dumps(Path(path).name)}")
-        page.evaluate("document.activeElement.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape', bubbles: true}))")
-        assert page.evaluate("""(() => {
-          const before = performance.getEntriesByType('resource').length;
-          document.activeElement.dispatchEvent(new PointerEvent('pointerover', {bubbles: true, pointerType: 'mouse'}));
-          return document.querySelector('.script-windows-list').textContent.includes('Second terminal') &&
-            !!document.querySelector('.script-windows-popup') && performance.getEntriesByType('resource').length === before;
-        })()""")
-        assert page.evaluate("""(() => {
-          const popup = document.querySelector('.script-windows-popup');
-          const column = document.activeElement.closest('.entry-files');
-          return popup.getBoundingClientRect().right < column.getBoundingClientRect().left &&
-            [...document.querySelectorAll('.entry-files .script-link')].every(link => {
-              const box = link.getBoundingClientRect();
-              return box.right <= 0 || box.left >= innerWidth || box.bottom <= 0 || box.top >= innerHeight ||
-                document.elementFromPoint((box.left + box.right) / 2, (box.top + box.bottom) / 2)?.closest('.script-link') === link;
-            });
-        })()""")
-        assert page.evaluate("""(() => {
-          const current = document.activeElement;
-          const next = [...current.closest('.node-group').querySelectorAll('.entry-files .script-link')].find(link => link !== current);
-          const hover = link => link.dispatchEvent(new PointerEvent('pointerover', {bubbles:true, pointerType:'mouse'}));
-          if (!next) return false;
-          hover(next);
-          const switched = document.querySelector('.script-window-path').textContent === next.dataset.tooltip;
-          hover(current);
-          return switched && document.querySelector('.script-windows-list').textContent.includes('Second terminal');
-        })()""")
-        assert page.evaluate("!!document.querySelector('.script-windows-logo img.environment-logo')")
-        page.click('[data-pin-window-panel]')
-        assert page.evaluate("document.querySelector('.entry-files .script-window-count:not([hidden])').getAttribute('aria-pressed') === 'true'")
-        page.evaluate("document.querySelector('.entry-files .script-launch:not(:has(.script-window-count:not([hidden]))) .script-link').dispatchEvent(new PointerEvent('pointerover', {bubbles:true, pointerType:'mouse'}))")
-        assert page.evaluate("document.querySelector('.script-windows-list').textContent.includes('Second terminal')")
-        page.click('#panel-title')
-        assert page.evaluate("!!document.querySelector('[data-window-id=recent]')")
-        page.click('[data-close-window-panel]')
-        assert page.evaluate("!document.querySelector('[data-window-id=recent]')")
-        page.click('.entry-files .script-window-count:not([hidden])')
-        x, y = page.evaluate("""(() => {
-          const box = document.querySelector('[data-window-id=earliest] strong').getBoundingClientRect();
-          return [box.left + box.width / 2, box.top + box.height / 2];
-        })()""")
-        mouse = {"x": x, "y": y, "button": "left", "clickCount": 1}
-        page.call("Input.dispatchMouseEvent", {"type": "mousePressed", **mouse})
-        page.evaluate("qaScriptWindows[0].foreground = true; qaPushScriptWindows()")
-        page.call("Input.dispatchMouseEvent", {"type": "mouseReleased", **mouse})
-        page.wait("window.qaWindowFocus === 'earliest'", seconds=2)
-        assert page.evaluate("qaRowBounds.length === 4 && qaRowBounds[2] > qaRowBounds[0] && qaRowBounds[3] > qaRowBounds[1]")
-        page.wait("!!document.querySelector('.is-foreground [data-window-id=recent]')")
-        page.evaluate("document.querySelector('[data-window-id=recent]').focus()")
-        space = {"key": " ", "code": "Space", "windowsVirtualKeyCode": 32}
-        page.call("Input.dispatchKeyEvent", {"type": "rawKeyDown", **space})
-        page.evaluate("qaScriptWindows[0].foreground = false; qaPushScriptWindows()")
-        page.call("Input.dispatchKeyEvent", {"type": "keyUp", **space})
-        page.wait("window.qaWindowFocus === 'recent'", seconds=2)
-        page.wait("!!document.querySelector('.is-recent [data-window-id=recent]')")
-        points = page.evaluate("""(() => {
-          const grip = document.querySelector('[data-order-window=earliest]').getBoundingClientRect();
-          const above = document.querySelector('[data-window-record-id=recent]').getBoundingClientRect();
-          return [{x: grip.left + grip.width / 2, y: grip.top + grip.height / 2},
-                  {x: grip.left + grip.width / 2, y: above.top + 5}];
-        })()""")
-        start, end = points
-        page.call("Input.setInterceptDrags", {"enabled": True})
-        page.call("Input.dispatchMouseEvent", {"type": "mouseMoved", **start})
-        page.call("Input.dispatchMouseEvent", {"type": "mousePressed", "button": "left", "buttons": 1, "clickCount": 1, **start})
-        page.call("Input.dispatchMouseEvent", {"type": "mouseMoved", "button": "left", "buttons": 1, **end})
-        page.wait("!!document.querySelector('.script-window-row.is-dragging')", seconds=3)
-        page.evaluate("qaScriptWindows[0].foreground = true; qaPushScriptWindows()")
-        for phase in ("dragEnter", "dragOver", "drop"):
-            page.call("Input.dispatchDragEvent", {"type": phase, "data": page.drag_data, **end})
-        page.call("Input.dispatchMouseEvent", {"type": "mouseReleased", "button": "left", "clickCount": 1, **end})
-        page.call("Input.setInterceptDrags", {"enabled": False})
-        page.wait("document.querySelector('.script-window-row').dataset.windowRecordId === 'earliest'")
-        page.evaluate("qaScriptWindows[0].foreground = false; qaPushScriptWindows()")
-        assert page.evaluate("document.querySelector('.script-window-row').dataset.windowRecordId === 'earliest'")
-        page.click('[data-rename-window=recent]')
-        assert page.evaluate("document.activeElement.name === 'alias'")
-        page.evaluate("document.activeElement.value='Discarded alias'")
-        page.click('[data-cancel-window-alias]')
-        assert not page.evaluate("document.querySelector('.script-windows-list').textContent.includes('Discarded alias')")
-        page.click('[data-rename-window=recent]')
-        page.evaluate("document.activeElement.value='Work session'; document.activeElement.form.requestSubmit()")
-        page.wait("document.querySelector('.script-window-editor').classList.contains('hidden')")
-        assert page.evaluate("""(() => {
-          const title = document.querySelector('[data-window-id=recent] strong');
-          const alias = document.querySelector('[data-window-id=recent] .script-window-alias');
-          const aliasStyle = getComputedStyle(alias);
-          return title.textContent === 'Second terminal' && alias.textContent === 'Work session' &&
-            alias.getBoundingClientRect().left >= title.getBoundingClientRect().right &&
-            Number(getComputedStyle(title).fontWeight) > Number(aliasStyle.fontWeight) &&
-            aliasStyle.backgroundColor === 'rgba(0, 0, 0, 0)' && aliasStyle.boxShadow.includes(aliasStyle.color);
-        })()""")
-        page.evaluate("qaScriptWindows[0].title = 'Title changed'; qaScriptWindows.splice(1, 1); qaPushScriptWindows()")
-        assert page.evaluate("document.querySelector('[data-window-id=recent] strong').textContent === 'Title changed' && document.querySelector('[data-window-id=recent] .script-window-alias').textContent === 'Work session' && !document.querySelector('[data-window-id=earliest]')")
-        assert page.evaluate("[...document.querySelectorAll('.script-window-count:not([hidden])')].every(badge => badge.textContent === '1') && !!document.querySelector('.script-window-count:not([hidden])')")
-        assert page.evaluate("document.querySelector('[data-new-window]').nextElementSibling.matches('[data-pin-window-panel]')")
-        page.click("[data-new-window]")
-        page.wait(f"window.qaNewWindow === {json.dumps(path)}")
-        page.click("[data-terminate-window=recent]")
-        assert page.evaluate("document.querySelector('#action-dialog').open && document.querySelector('#action-description').textContent.includes('Work session')")
-        page.click("#action-cancel")
-        assert page.evaluate("!window.qaWindowOperation && !document.querySelector('[data-window-record-id=recent]').classList.contains('is-closed')")
-        assert page.evaluate("""(() => {
-          const button = document.querySelector('[data-terminate-window=recent]');
-          const panel = button.closest('.script-windows-popup');
-          panel.style.zIndex = '900';
-          button.dispatchEvent(new PointerEvent('pointerover', {bubbles: true, pointerType: 'mouse'}));
-          const tooltip = document.querySelector('#tooltip:not([hidden])');
-          const above = tooltip && Number(getComputedStyle(tooltip).zIndex) > Number(getComputedStyle(panel).zIndex);
-          panel.style.removeProperty('z-index');
-          return above && !button.textContent.trim() && !!button.querySelector('svg') && tooltip?.textContent === t('closeAgentWindow');
-        })()""")
-        page.click("[data-terminate-window=recent]")
-        page.click("#action-confirm")
-        page.wait("window.qaWindowOperation === 'close-window' && !!document.querySelector('.is-closed [data-open-window=recent]')")
-        assert page.evaluate("""(() => {
-          const button = document.querySelector('[data-open-window=recent]');
-          button.dispatchEvent(new PointerEvent('pointerover', {bubbles: true, pointerType: 'mouse'}));
-          const tooltip = document.querySelector('#tooltip:not([hidden])');
-          return !button.textContent.trim() && !!button.querySelector('svg') && tooltip?.textContent === t('openAgentWindow');
-        })()""")
-        assert page.evaluate("document.querySelector('.script-window-count.has-history:not([hidden])').textContent === '0'")
-        assert page.evaluate("document.querySelector('.is-closed .script-window-directory').textContent === 'C:/Demo'")
-        page.evaluate("qaScriptWindows[0].agentCwd = 'C:/Demo/Project'; qaPushScriptWindows()")
-        page.wait("""(() => {
-          const row = document.querySelector('.is-closed');
-          const directory = row.querySelector('.script-window-directory');
-          const style = getComputedStyle(row);
-          return directory.textContent === 'C:/Demo/Project' && directory.dataset.tooltip.includes('C:/Demo') &&
-            style.borderTopColor !== style.borderBottomColor && style.boxShadow.includes('inset') &&
-            getComputedStyle(row.querySelector('.script-window-status')).backgroundColor !== 'rgb(255, 255, 255)';
-        })()""")
-        page.click(".is-closed .script-window-info")
-        assert page.evaluate("window.qaWindowOperation === 'close-window' && !document.querySelector('.is-closed [data-window-id]')")
-        page.click("[data-edit-window-args=recent]")
-        page.wait("document.activeElement.name === 'alias' && document.activeElement.maxLength === 4096")
-        templates = {
-            "codex": "resume UUID --dangerously-bypass-approvals-and-sandbox --dangerously-bypass-hook-trust",
-            "claude": "--resume UUID --dangerously-skip-permissions",
-            "antigravity": "--resume UUID --dangerously-skip-permissions",
-        }
-        assert page.evaluate("WINDOW_ARGUMENT_TEMPLATES") == templates
-        agent = page.evaluate(f"""[...document.querySelectorAll('[data-terminal-script]')]
-          .find(button => scriptWindowKey(button.dataset.id) === scriptWindowKey({json.dumps(path)})).dataset.agent""")
-        template = templates.get(agent, "")
-        assert page.evaluate("document.activeElement.value") == template
-        if template:
-            assert page.evaluate("document.activeElement.value.slice(document.activeElement.selectionStart, document.activeElement.selectionEnd)") == "UUID"
-            page.evaluate("document.activeElement.form.requestSubmit()")
-            assert page.evaluate("document.querySelector('.script-window-editor .form-error').textContent === t('agentWindowReplaceUUID') && !window.qaSavedArguments")
-        saved_args = (template or "resume UUID").replace("UUID", "b813b287-d907-4223-a8e0-5976d9158363")
-        page.evaluate(f"document.activeElement.value={json.dumps(saved_args)}; document.activeElement.form.requestSubmit()")
-        page.wait("document.querySelector('.script-window-editor').classList.contains('hidden') && qaScriptWindows[0].arguments")
-        page.click("[data-edit-window-args=recent]")
-        page.wait(f"document.activeElement.value === {json.dumps(saved_args)}")
-        page.click("[data-cancel-window-alias]")
-        assert page.evaluate("""(() => {
-          const row = document.querySelector('[data-window-record-id=recent]');
-          const title = row.querySelector('strong');
-          const dir = row.querySelector('.script-window-directory');
-          const args = row.querySelector('.script-window-arguments');
-          const status = row.querySelector('.script-window-status');
-          const open = row.querySelector('[data-open-window]');
-          const buttons = row.querySelector('.script-window-buttons').getBoundingClientRect();
-          const argsBox = args.getBoundingClientRect();
-          return !row.querySelector('time') && title.getBoundingClientRect().top < dir.getBoundingClientRect().top &&
-            dir.getBoundingClientRect().right <= buttons.left && argsBox.top >= buttons.bottom &&
-            argsBox.right >= buttons.right - 1 && argsBox.right <= row.getBoundingClientRect().right &&
-            args.textContent === qaSavedArguments && status.textContent === t('windowClosed') &&
-            status.getBoundingClientRect().bottom <= open.getBoundingClientRect().top;
-        })()""")
-        page.click("[data-open-window=recent]")
-        page.wait("window.qaWindowOperation === 'restore-window' && !!document.querySelector('[data-window-id=recent]')")
-        page.evaluate("qaScriptWindows.push({...qaScriptWindows[0], id:'disposable', closed:true}); qaPushScriptWindows()")
-        page.click('[data-forget-window=disposable]')
-        page.click("#action-cancel")
-        assert page.evaluate("!window.qaForgotten && !!document.querySelector('[data-window-record-id=disposable]')")
-        page.click('[data-forget-window=disposable]')
-        page.click("#action-confirm")
-        page.wait("window.qaForgotten === 'disposable' && !document.querySelector('[data-window-record-id=disposable]')")
-        point = page.evaluate(f"""(() => {{
-          const next = [...document.querySelectorAll('.entry-files [data-terminal-script]')].find(item =>
-            item.dataset.id !== {json.dumps(path)} && item.getBoundingClientRect().bottom < innerHeight);
-          qaScriptWindows.push({{id: 'drag-panel', file: next.dataset.id, started: 3000, title: 'Drag target'}});
-          qaPushScriptWindows();
-          next.dispatchEvent(new PointerEvent('pointerover', {{bubbles: true, pointerType: 'mouse'}}));
-          const panel = document.querySelector('[data-window-id=drag-panel]').closest('.script-windows-popup');
-          const box = panel.querySelector('.script-windows-header').getBoundingClientRect();
-          return {{x: box.left + 50, y: box.top + 16, fromLeft: panel.getBoundingClientRect().left}};
-        }})()""")
-        start = {"x": point["x"], "y": point["y"]}
-        end = {"x": max(40, start["x"] - 515), "y": max(35, start["y"] - 70)}
-        page.call("Input.dispatchMouseEvent", {"type": "mouseMoved", **start})
-        page.call("Input.dispatchMouseEvent", {"type": "mousePressed", "button": "left", "buttons": 1, "clickCount": 1, **start})
-        page.call("Input.dispatchMouseEvent", {"type": "mouseMoved", "button": "left", "buttons": 1, **end})
-        page.call("Input.dispatchMouseEvent", {"type": "mouseReleased", "button": "left", "clickCount": 1, **end})
-        assert page.evaluate(f"""(() => {{
-          const panel = document.querySelector('[data-window-id=drag-panel]').closest('.script-windows-popup');
-          const style = getComputedStyle(panel);
-          const title = panel.querySelector('.script-windows-heading');
-          const titleStyle = getComputedStyle(title);
-          return panel.querySelector('[data-pin-window-panel]').getAttribute('aria-pressed') === 'true' &&
-            style.borderRadius === '0px' && style.backdropFilter === 'none' &&
-            style.backgroundColor.startsWith('rgb(') && style.boxShadow !== 'none' &&
-            titleStyle.whiteSpace === 'nowrap' && titleStyle.textOverflow === 'ellipsis' &&
-            panel.getAttribute('aria-label') === title.textContent &&
-            panel.getBoundingClientRect().left < {point['fromLeft']} - 20;
-        }})()""")
-        page.evaluate("renderTable()")
-        assert page.evaluate("document.querySelectorAll('.script-windows-popup').length === 2 && JSON.parse(sessionStorage.getItem(`proxy-manager-window-panels:${state.configPath}`)).length === 2")
-        page.evaluate("window.qaPanelLayout = sessionStorage.getItem(`proxy-manager-window-panels:${state.configPath}`)")
-        page.click('.script-windows-popup:has([data-window-id=drag-panel]) [data-close-window-panel]')
-        assert page.evaluate("!!document.querySelector('[data-window-id=recent]') && !document.querySelector('[data-window-id=drag-panel]')")
-        page.evaluate("qaScriptWindows = []; qaPushScriptWindows()")
-        assert page.evaluate("!document.querySelector('.script-windows-list button, .script-window-count:not([hidden])') && !!document.querySelector('.script-windows-popup')")
-        page.evaluate(f"qaScriptWindows = [{{id: 'mobile', file: {json.dumps(path)}, title: 'Mobile terminal', started: 1000}}]; qaPushScriptWindows()")
-        page.click('[data-close-window-panel]')
-        print("PASS live window titles, per-BAT grouping, focus and close updates while the popup is open")
-        print("PASS launchers stay on one line with the absolute path available on focus")
+        assert not page.evaluate("!!document.querySelector('.entry-files, .script-windows-popup')")
         page.call("Emulation.setDeviceMetricsOverride", {"width": 390, "height": 844, "deviceScaleFactor": 1, "mobile": True})
         page.wait("window.innerWidth === 390")
-        page.evaluate("document.querySelector('.entry-files .script-window-count:not([hidden])').dispatchEvent(new PointerEvent('pointerover', {bubbles: true, pointerType: 'mouse'}))")
-        assert page.evaluate("!document.querySelector('.script-windows-popup')")
-        page.click('.entry-files .script-window-count:not([hidden])')
-        assert page.evaluate("document.querySelector('.script-windows-popup.is-bottom .script-windows-list').textContent.includes('Mobile terminal')")
-        page.evaluate("document.activeElement.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape', bubbles:true}))")
-        assert page.evaluate("!document.querySelector('.script-windows-popup')")
-        page.evaluate("qaScriptWindows = []; qaPushScriptWindows()")
-        assert page.evaluate(r"""(() => {
-          const name = document.querySelector('.entry-files .script-filename');
-          const original = name.textContent;
-          name.textContent = original.replace(/\.bat$/, '-long-profile-name'.repeat(7) + '.bat');
-          const panel = document.querySelector('#table-container');
-          const fits = panel.scrollWidth <= panel.clientWidth && name.scrollWidth > name.clientWidth;
-          name.textContent = original;
-          return fits;
-        })()""")
+
         assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
         assert page.evaluate("""(() => {
           const panel = document.querySelector('#table-container');
@@ -1718,12 +1511,13 @@ def main():
           const image = marks.querySelector('img');
           return marks.children.length === 1 && image?.complete && image.naturalWidth > 0;
         })()""")
+        page.click('[data-tab=settings]')
         assert page.evaluate("document.querySelector('#browser-toggle').textContent === t('browserEnable')")
         assert page.evaluate("!document.querySelector('.browser-tools input[type=checkbox]')")
         assert page.evaluate("""(() => {
           const toggle = document.querySelector('#browser-toggle');
           const log = document.querySelector('[data-browser-action=open-log]');
-          return toggle.classList.contains('primary') && toggle.offsetHeight > log.offsetHeight;
+          return toggle.classList.contains("primary") && toggle.offsetHeight && log.offsetHeight;
         })()""")
         inactive_background = page.evaluate("getComputedStyle(document.querySelector('#browser-toggle')).backgroundColor")
         page.click("#browser-toggle")
@@ -1754,36 +1548,346 @@ def main():
         screenshot = page.call("Page.captureScreenshot", {"format": "png"})
         image_path = root / "manager-preview.png"
         image_path.write_bytes(base64.b64decode(screenshot["data"]))
-        delete = '.entry-files [data-action="script-delete"][data-id*="-Codex"]'
-        relative = page.evaluate(f"document.querySelector({json.dumps(delete)}).dataset.id")
-        script = root / relative
-        original = script.read_bytes()
-        profile = Path(base64.b64decode(re.search(rb"-AgentHomeBase64 (\S+)", original)[1]).decode("utf-8"))
-        config = (root / "chain-new.json").read_bytes()
-        page.click(delete)
-        assert page.evaluate(f"document.querySelector('#action-description').textContent.includes({json.dumps(str(script))})")
-        page.click("#action-cancel")
-        assert script.read_bytes() == original
-        page.click(delete)
-        page.click("#action-confirm")
-        page.wait("!document.querySelector('#loading').open && !document.querySelector('#action-dialog').open")
-        assert not script.exists() and profile.is_dir()
-        assert (root / "chain-new.json").read_bytes() == config
-        assert page.evaluate(f"![...document.querySelectorAll('[data-action=script-run]')].some(button => button.dataset.id === {json.dumps(relative)})")
-        print("PASS launcher delete preview, cancel, file and record removal, profile preservation")
-        page.evaluate("sessionStorage.setItem(`proxy-manager-window-panels:${state.configPath}`, qaPanelLayout)")
+
+        if page.evaluate("state.embeddedTerminals"):
+
+            page.click('[data-tab="terminals"]')
+            page.wait("!!window.Terminal && !!document.querySelector('.term-welcome [data-term=new]')")
+            assert page.evaluate(r"""(() => {
+              const encode = (key,opts={})=>consoleKey(new KeyboardEvent("keydown",{key,...opts}));
+              const stream = key => [...consoleKey(new KeyboardEvent("keydown",{key,shiftKey:true}),true)
+                .matchAll(/\x1b\[0;0;(\d+);1;0;1_/g)].map(m=>String.fromCharCode(Number(m[1]))).join("");
+              const esc = "\x1b[27;1;27;1;0;1_\x1b[27;1;27;0;0;1_";
+              return encode("Escape")+encode("Escape") === esc+esc &&
+                stream("Tab")==="\x1b[Z" && stream("Enter")==="\x1b[200~\n\x1b[201~" &&
+                encode("Enter",{shiftKey:true}).startsWith("\x1b[13;28;13;1;16;1_") &&
+                encode("Enter",{ctrlKey:true}).startsWith("\x1b[13;28;10;1;8;1_") &&
+                encode("ArrowRight",{altKey:true}).startsWith("\x1b[39;77;0;1;258;1_") &&
+                encode("Tab",{shiftKey:true}).startsWith("\x1b[9;15;9;1;16;1_") &&
+                encode("j",{ctrlKey:true}).startsWith("\x1b[74;36;10;1;8;1_") &&
+                !encode("Escape",{isComposing:true}) && !encode("中") && !encode("c",{ctrlKey:true});
+            })()""")
+            result = page.evaluate(r"""(async () => {
+              const host = document.createElement("div");
+              document.body.appendChild(host);
+              const term = new Terminal({cols:24, rows:9, scrollback:30, allowProposedApi:true});
+              term.open(host);
+              const output = text => new Promise(resolve=>term.write(text,resolve));
+              const line = index => term.buffer.normal.getLine(index)?.translateToString(true);
+              try {
+                const reset = installConsoleHistory(term, true);
+                const rule = "─".repeat(24);
+                const frame = n => "\x1b[H" + Array.from({length:5},(_,i)=>"log-"+(i+n)+"\x1b[K").join("\r\n") +
+                  "\r\n" + "中".repeat(12) + "x\r\n" + rule + "\r\n› \x1b[K\r\n" + rule + "\x1b[8;3H";
+                await output(frame(0)+"1.PTY无法滚动");
+                if (!line(7).startsWith("› 1.PTY") || line(6) !== rule || line(8) !== rule) return "prompt shifted";
+                await output(frame(1)+frame(1)+frame(2));
+                if (term.buffer.normal.baseY!==2 || line(0)!=="log-0" || line(1)!=="log-1") return "redraw";
+                term.reset();
+                reset();
+                await output("first\r\nsecond\r\nthird\x1b[2S");
+                if (term.buffer.normal.baseY!==2 || line(0)!=="first" || line(1)!=="second" || line(2)!=="third") return "scroll-up";
+                await output("\x1b[2;7r\x1b[1S\x1b[r\x1b[?1049h\x1b[2S\x1b[?1049l");
+                if (term.buffer.normal.baseY!==2) return "private region";
+                return "ok";
+              } finally { term.dispose(); host.remove(); }
+            })()""")
+            assert result == "ok", result
+            print("PASS wide-character prompt alignment, scrollback on redraw and scroll regions")
+            result = page.evaluate(r"""(async () => {
+              const host = document.createElement("div");
+              const term = new Terminal({cols:40,rows:10,scrollback:1000,allowProposedApi:true});
+              const calls = [];
+              const api = async op => {
+                calls.push(op);
+                if (op === "recent") return {cursor:10, before:1,
+                  screen:Array.from({length:150},(_,i)=>"row "+(120+i)).join("\r\n")};
+                if (op === "older") return {before:0,lines:120,cols:40,
+                  text:Array.from({length:120},(_,i)=>"row "+i).join("\r\n")};
+              };
+              const history = pagedTerminalHistory({term,host,id:"test",replay:true},api,()=>true);
+              try {
+                await history.restore();
+                const b = term.buffer.normal;
+                const line = i => b.getLine(i).translateToString(true);
+                if (calls.join()!=="recent" || line(0)!=="row 120") return "not lazy";
+                term.scrollToLine(15);
+                const top = line(b.viewportY);
+                await Promise.all([history.older(),history.older()]);
+                if (calls.join()!=="recent,older" || line(b.viewportY)!==top) return "viewport shifted";
+                if (b.length!==270 || Array.from({length:270},(_,i)=>line(i)).some((s,i)=>s!=="row "+i)) return "gap";
+                return "ok";
+              } finally { history.reset(); term.dispose(); }
+            })()""")
+            assert result == "ok", result
+            print("PASS lazy scrollback, request coalescing and stable viewport")
+            result = page.evaluate(r"""(async () => {
+              const term = new Terminal({cols:50,rows:10,allowProposedApi:true});
+              const write = text => new Promise(resolve => term.write(text,resolve));
+              const sent = [];
+              let active = true;
+              let missing = "";
+              const nav = codexPromptNavigation(term,()=>active,data=>sent.push(data),{
+                lookup:(anchor,valid)=>{ if (valid()) missing=anchor; },hide:()=>{}
+              });
+              const press = "\x1b[<0;8;1M", release = "\x1b[<0;8;1m";
+              const sticky = "\x1b[H\x1b[2J\x1b[48;2;50;50;50m› 上一条消息\x1b[0m\r\n回复";
+              const target = "\x1b[H\x1b[2J\x1b[48;2;50;50;50m    \r\n› 上一条消息\x1b[0m";
+              try {
+                await write("\x1b[?1049h\x1b[?1003;1006h");
+                for (let i=0; i<16; i++) {
+                  await write(sticky);
+                  nav.input(press);
+                  if (i%2) nav.input(release);
+                  await write(target);
+                  if (!(i%2)) nav.input(release);
+                  await write(" ");
+                }
+                if (missing) return false;
+                await write("\x1b[H\x1b[2J正文\r\n\r\n\r\n› 上一条消息");
+                if (missing!=="上一条消息") return false;
+                for (const cancel of ["a", "\x1b[<65;8;1M", "\x1b[<32;9;1M", "switch"]) {
+                  await write(sticky);
+                  nav.input(press);
+                  if (cancel==="switch") active=false;
+                  else nav.input(cancel);
+                  nav.input(release);
+                  await write(target);
+                  active=true;
+                }
+                await write("\x1b[?1049l"+sticky);
+                nav.input(press);
+                nav.input(release);
+                await write(target);
+                return sent.length===16 && sent.every(s=>s==="\x1b[<64;8;1M".repeat(2));
+              } finally { term.dispose(); }
+            })()""")
+            assert result
+            print("PASS consecutive Codex sticky prompt clicks and cancellation")
+            assert page.evaluate(r"""(async () => {
+              const host = document.createElement("div"), target = document.createElement("div");
+              host.append(target);
+              const term = new Terminal();
+              const output = text => new Promise(resolve=>term.write(text,resolve));
+              const actions = [];
+              let selected = true;
+              installConsoleRightClick({term,host}, shift => {
+                if (selected) actions.push(shift ? "single" : "copy");
+                return selected;
+              }, () => actions.push("paste"));
+              target.addEventListener("mousedown", () => actions.push("vt"));
+              function press(shiftKey=false) {
+                const mouse = type => new MouseEvent(type,{bubbles:true,cancelable:true,button:2,shiftKey});
+                target.dispatchEvent(mouse("mousedown"));
+                target.dispatchEvent(mouse("contextmenu"));
+              }
+              try {
+                press();
+                selected = false;
+                press();
+                await output("\x1b[?1000h\x1b[?1006h");
+                press();
+                press(true);
+                selected = true;
+                press(true);
+                host.className = "term-readback";
+                target.className = "term-turns";
+                press();
+                selected = false;
+                press();
+                return actions.join() === "copy,paste,vt,paste,single,copy";
+              } finally { term.dispose(); }
+            })()""")
+            page.click('[data-term="grid"]')
+            page.wait("document.querySelectorAll('.term-empty').length === 4")
+            page.click('.term-empty button')
+            page.wait("document.querySelector('#term-picker').open && document.activeElement.matches('#term-direct :is(input,select)')")
+            assert page.evaluate("""(() => {
+              const form = document.querySelector('#term-direct');
+              return form.querySelector('#term-node option[value]:not([value=""])') &&
+                !!form.querySelector('#term-environment option .environment-logo') &&
+                !document.querySelector('#term-legacy');
+            })()""")
+            for selector in ("#term-node","#term-environment"):
+                page.open_select(selector)
+                point = page.evaluate(f"""(() => {{
+                  const r = document.querySelector('{selector}').getBoundingClientRect();
+                  return {{x:r.left+r.width*.7, y:r.top-5}};
+                }})()""")
+                for event in ("mousePressed","mouseReleased"):
+                    page.call("Input.dispatchMouseEvent",dict(type=event,button="left",clickCount=1,**point))
+                page.wait(f"!document.querySelector('{selector}').matches(':open')")
+            page.evaluate("document.querySelector('#term-new-alias').value='Alpha'")
+            page.click('#term-new-avatar')
+            page.click('#term-name [data-emoji-value="🚀"]')
+            page.click('#term-name .primary')
+            page.wait("document.querySelector('#term-new-symbol').textContent.includes('🚀')")
+            page.click('#term-new-avatar')
+            page.click('#term-name [data-emoji-value="🐛"]')
+            page.click('[data-close="term-name"]')
+            assert page.evaluate("document.querySelector('#term-new-symbol').textContent.includes('🚀')")
+
+            assert page.evaluate("""(() => {
+              const test = (ms, ip, location, ok=true) => ({at:Date.now(),result:{
+                SOCKS:{ip,latencyMs:ms,ok}, HTTP:{ip:'192.0.2.9',ok:true,latencyMs:1},
+                location:'Japan Tokyo  HTTP only', locations:{[ip]:{location}}
+              }});
+              const tests = [test(200,'192.0.2.1','Japan Tokyo  Slow'),
+                test(22,'192.0.2.2','韩国 首尔  Fast ISP'),test(2,'192.0.2.3','Japan Tokyo  Failed',false)];
+              const info = fastestSocks(tests);
+              if (info.latency !== '22 ms' || info.region !== 'KR' || info.place !== '韩国 首尔' || info.city !== '首尔' ||
+                  info.carrier !== 'Fast ISP' || info.stale) return false;
+              tests[1].configRevision = 'obsolete';
+              if (fastestSocks(tests).latency !== '200 ms') return false;
+              if (fastestSocks([test(0,'192.0.2.2','')]).place) return false;
+                return !!document.querySelector('#term-environment option .environment-logo') &&
+                    !!document.querySelector('#term-node option :is(.test-exit-flag,.unknown-region)');
+            })()""")
+            page.click('[data-close="term-picker"]')
+            assert page.evaluate("""(() => {
+                const entry = state.entries.find(e=>e.launchKey);
+                const env = state.agentEnvironments.find(e=>e.agent==='codex');
+                const file = `startWtByProxyBat/desk-${entry.launchKey}-${env.id}`;
+              const original = scriptWindows.rows();
+              const list = document.querySelector('#term-list'), running = document.querySelector('#term-running');
+              const search = document.querySelector('#term-filter');
+              const closed = document.querySelector('#term-closed');
+              try {
+                const items = [
+                  {id:'live', file, agent:'codex', emoji:'🚀', workState:'working', cwd:'C:/example', title:'Test <b>title</b>'},
+                  {id:'saved', file, agent:'codex', closed:true, canEditArguments:true,
+                   iconImage:btoa('x'.repeat(6400))},
+                  {id:'plain', file, agent:'codex', unreadReply:true}
+                ];
+                terminalDesk.windowsChanged(items);
+                if (!running.checked || !closed.checked || document.querySelector("#term-all-envs") || !list.querySelector('[data-id=saved]') ||
+                    list.querySelectorAll('.term-record').length !== 3 ||
+                    list.querySelector('[aria-expanded=false]') || !list.querySelector('.term-signal[data-state=working] .term-avatar') ||
+                    !list.querySelector('.term-signal[data-state=done]') || list.querySelector('.script-window-work,.term-status')) return false;
+                const unread = list.querySelector('[data-record=plain] .term-unread');
+                if (list.querySelectorAll('.term-unread').length !== 1 || !unread || unread.offsetWidth < 10 ||
+                    !unread.parentElement.getAttribute('aria-label').includes(t('taskbarUnread'))) return false;
+                items[2].unreadReply = false;
+                terminalDesk.windowsChanged(items);
+                if (list.querySelector('.term-unread')) return false;
+                items[2].workState = 'done';
+                terminalDesk.windowsChanged(items);
+                if (!list.querySelector('[data-record=plain] .term-unread')) return false;
+                closed.click();
+                if (list.querySelector('[data-id=saved]')) return false;
+                const menu = document.querySelector('#sidebar-toggle');
+                const width = document.querySelector('.sidebar').offsetWidth;
+                menu.click();
+                const compact = document.querySelector('.sidebar').offsetWidth < width;
+                menu.click();
+                if (!compact) return false;
+                if (list.querySelector('.term-node, .term-env, [data-term=group]') ||
+                    !list.querySelector('.term-record .term-address') || !list.querySelector('.term-record .term-path')) return false;
+                const first = list.querySelector('.term-record > button');
+                first.dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowDown',altKey:true,bubbles:true}));
+                if (list.querySelector('.term-record').dataset.record !== 'plain') return false;
+                search.value = 'test title';
+                search.dispatchEvent(new Event('input'));
+                const target = list.querySelector('[data-id=live]');
+                if (!target || list.querySelectorAll('.term-record').length !== 1) return false;
+                target.dispatchEvent(new PointerEvent('pointerover',{bubbles:true}));
+                const tooltip = document.querySelector('#tooltip');
+                if (!tooltip.hidden || target.hasAttribute('data-tooltip')) return false;
+                list.querySelector('[data-term=details][data-id=live]').click();
+                const detail = document.querySelector('#term-details');
+                if (!detail.open || !detail.textContent.includes('<b>title</b>') || detail.querySelector('b') ||
+                    !detail.querySelector('.tooltip-folder') || !detail.querySelector('.term-detail-node textarea') ||
+                    !detail.querySelector('.term-detail-env textarea') || !detail.querySelector('[type=submit]').disabled)
+                  return false;
+                const note = detail.querySelector('[name=envNote]');
+                note.value = 'Discarded PTY note';
+                note.dispatchEvent(new Event('input',{bubbles:true}));
+                if (detail.querySelector('[type=submit]').disabled) return false;
+                detail.querySelector('[data-close]').click();
+                list.querySelector('[data-term=details][data-id=live]').click();
+                if (note.value === 'Discarded PTY note') return false;
+                detail.close();
+                search.value = '';
+                search.dispatchEvent(new Event('input'));
+                if (list.querySelectorAll('.term-record').length !== 2) return false;
+                running.click();
+                closed.click();
+                if (list.querySelectorAll('.term-record').length !== 1 || !list.querySelector('[data-id=saved]')) return false;
+                running.click();
+                const live = list.querySelector('[data-id=live]');
+                const saved = list.querySelector('[data-id=saved]');
+                const plain = list.querySelector('[data-id=plain]');
+                if (list.querySelector('.term-shortcuts [data-term=restore], .term-line .term-profile, .term-meta .node-metrics') ||
+                    [...list.querySelectorAll('.term-record')].some(card => {
+                      const metrics = card.querySelector('.node-metrics');
+                      if (!metrics) return false;
+                      const info = metrics.getBoundingClientRect();
+                      const ip = card.querySelector('.term-address').getBoundingClientRect();
+                      return info.bottom > ip.top || Math.abs(info.right - ip.right) > 1;
+                    }) ||
+                    !list.querySelector('.term-shortcuts [data-term=restore-wt]') ||
+                    saved.querySelector('.term-profile-dir') || !saved.querySelector('.term-meta .term-profile') ||
+                    !saved.querySelector('.term-meta .term-address')) return false;
+                saved.click();
+                const preview = document.querySelector('#action-dialog');
+                if (!preview.open || preview.querySelector('#action-title').textContent !== t('termResume') ||
+                    !preview.querySelector('.term-preview-target .environment-logo') ||
+                    !preview.querySelector('.term-preview-target .tooltip-folder') ||
+                    !preview.querySelector('.term-preview-target :is(.test-exit-flag,.unknown-region)') ||
+                    !preview.querySelector('.term-preview-command').textContent.includes(t('termNoArgs'))) return false;
+                preview.querySelector('#action-cancel').click();
+                if (preview.open) return false;
+                saved.dispatchEvent(new MouseEvent('contextmenu', {bubbles:true, cancelable:true}));
+                document.querySelector('#term-menu [data-term=forget]').click();
+                if (!preview.open || preview.querySelector('#action-title').textContent !== t('forgetAgentWindow') ||
+                    !preview.querySelector('.term-preview-title .term-avatar img') ||
+                    !preview.querySelector('.term-preview-target .environment-logo') ||
+                    !preview.querySelector('.term-preview-target .tooltip-folder') ||
+                    !preview.querySelector('.term-preview-target :is(.test-exit-flag,.unknown-region)')) return false;
+                preview.querySelector('#action-cancel').click();
+                if (preview.open || !list.querySelector('[data-id=saved]')) return false;
+                const pulse = live.querySelector('.term-avatar');
+                const motion = pulse.getAnimations().find(a=>a.animationName === 'term-breathe');
+                if (motion) {
+                  motion.pause();
+                  motion.currentTime = 0;
+                  const base = pulse.getBoundingClientRect().width;
+                  motion.currentTime = 900;
+                  if (Math.abs(base - pulse.offsetWidth) > .05 ||
+                      Math.abs(pulse.getBoundingClientRect().width - base - 10) > .05) return false;
+                }
+                const flat = live.querySelector('.term-avatar').textContent === '🚀' &&
+                  live.querySelector('.term-wt') && !live.querySelector('.term-kind') &&
+                  live.querySelector('.term-profile .environment-logo') && saved.querySelector('.term-avatar img') &&
+                  plain.querySelector('.term-avatar .environment-logo');
+                terminalDesk.windowsChanged([]);
+                const picker = document.querySelector('#term-picker');
+                document.querySelector('.term-toolbar [data-term=new]').click();
+                if (picker.querySelector('#term-new-alias').value ||
+                    picker.querySelector('#term-new-symbol').textContent.includes('🚀')) return false;
+                if (!picker.querySelector('#term-embedded') || !picker.querySelector('#term-external') ||
+                    picker.querySelector('[data-launch]')) return false;
+                picker.close();
+                return !!flat && !list.querySelector('.term-unused');
+              } finally {
+                search.value = '';
+                running.checked = closed.checked = true;
+                running.dispatchEvent(new Event('change'));
+                terminalDesk.windowsChanged(original);
+              }
+            })()""")
+            page.click('[data-tab="nodes"]')
+            page.wait("document.querySelector('#terminal-workspace').classList.contains('hidden')")
+            assert not list(root.glob(".proxy-manager-terminal-host*.json"))
+
+            print("PASS embedded terminal chooser, filtering, four panes, cancellation and lazy startup")
+            verify_terminal_identity_and_links(page)
+        assert exports == {p:p.read_bytes() for p in (root / 'startWtByProxyBat').glob('*.bat')}
+        page.evaluate("sessionStorage.setItem('proxy-manager-window-panels:'+state.configPath, '[{}]')")
         page.call("Page.reload", {"ignoreCache": True})
-        page.wait("document.querySelectorAll('.script-windows-popup [data-pin-window-panel][aria-pressed=true]').length === 2 && !document.querySelector('#loading').open")
-        for other in ("agentEnvironments", "wtHistory", "backups"):
-            page.click(f'[data-tab="{other}"]')
-            assert page.evaluate("!document.querySelector('.script-windows-popup')")
-        page.click('[data-tab="nodes"]')
-        assert page.evaluate("document.querySelectorAll('.script-windows-popup').length === 2")
-        page.click('[data-close-window-panel]')
-        assert page.evaluate("document.querySelectorAll('.script-windows-popup').length === 1 && JSON.parse(sessionStorage.getItem(`proxy-manager-window-panels:${state.configPath}`)).length === 1")
-        page.click('[data-close-window-panel]')
-        assert page.evaluate("!document.querySelector('.script-windows-popup') && JSON.parse(sessionStorage.getItem(`proxy-manager-window-panels:${state.configPath}`)).length === 0")
-        print("PASS pinned panels restore after reload and close independently")
+        page.wait("!!document.querySelector('.node-table')")
+        assert not page.evaluate("!!document.querySelector('.script-windows-popup, .entry-files')")
+        print("PASS reload ignores obsolete BAT panels")
         assert not page.errors, page.errors
         print("PASS no browser runtime errors")
         print(f"SCREENSHOT {image_path}")

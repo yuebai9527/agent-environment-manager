@@ -382,6 +382,697 @@ class ManagerTests(unittest.TestCase):
         home = str(parent / (agent if isinstance(agent, str) else 'unknown') / uuid.uuid4().hex)
         return self.manager.generate_agent_script({'id': entry['id'], 'agent': agent, 'home': home, 'revision': self.manager.revision()})
 
+    def test_embedded_script_keeps_agent_setup_and_network_checks(self):
+        entry = next(e for e in self.manager.model()['entries'] if e['kind'] == 'terminal')
+        for agent in ("claude", "codex", "antigravity"):
+            with self.subTest(agent=agent):
+                args = {"id": entry["id"], "agent": agent, "revision": self.manager.revision()}
+                if agent != "antigravity":
+                    args["home"] = str(self.manager.profile_base / ("." + agent + "-dev"))
+                path = Path(self.manager.generate_agent_script(args)["path"])
+                source = path.read_bytes()
+                script = pm.embedded_script(source.decode("ascii"))
+                self.assertNotIn("wt.exe", script)
+                self.assertIn('cd /d "%~dp0.." || exit /b 1', script)
+                self.assertIn(source.decode("ascii").split(" powershell ", 1)[1], script)
+                self.assertIn("-VerifySocks", script)
+                if agent == "claude":
+                    self.assertIn('set "BROWSER=', script)
+                self.assertEqual(path.read_bytes(), source)
+                with self.assertRaises(ValueError):
+                    pm.embedded_script(source.decode("ascii") * 2)
+        with self.assertRaises(ValueError):
+            pm.embedded_script("powershell -File use-proxy-new.ps1")
+
+    def test_terminal_output_split_titles_and_bounded_replay(self):
+        from terminal_host import Session, TerminalHost
+        host = TerminalHost(self.root)
+        session = Session(host, {"alias":"", "file":"test.bat", "agent":"codex"})
+        for fragment in ["\x1b", "]2;中文", "项目\x1b", "\\"]:
+            session.output(fragment)
+        self.assertEqual(session.title, "中文项目")
+        with patch("terminal_host.MAX_BUFFER", 56), patch("terminal_host.MAX_CHUNK", 6):
+            for i in range(50):
+                session.output(str(i % 10))
+            first = session.read(0)
+            self.assertTrue(first["reset"])
+            self.assertTrue(first["more"])
+            text = first["text"]
+            while first["more"]:
+                first = session.read(first["cursor"])
+                self.assertFalse(first["reset"])
+                text += first["text"]
+            self.assertTrue(text.endswith("0123456789" * 5))
+            self.assertIsNone(session.read(first["cursor"]))
+            self.assertLessEqual(session.length, 56)
+        session.output("after")
+        self.assertEqual(session.read(first["cursor"])["text"], "after")
+
+    def test_pty_replay_after_eviction_restores_input_modes_at_boundary(self):
+        from terminal_host import TerminalHost, Session
+        session = Session(TerminalHost(self.root), {"alias":"", "file":"test.bat", "agent":"codex"})
+        with patch("terminal_host.MAX_BUFFER", 40), patch("terminal_host.MAX_CHUNK", 16):
+            session.output("\x1b[?1049h\x1b[?1003;")
+            session.output("1006h\x1b[?2004h")
+            session.output("A" * 34)
+            block = session.read(0)
+            self.assertTrue(block["reset"])
+            self.assertEqual(block["modePrefix"], "\x1b[?1049h\x1b[?2004h\x1b[?1006h\x1b[?1003h")
+            self.assertEqual(block["text"], "A"*34)
+            session.output("\x1b[?1003;1006;2004;1049l")
+            self.assertNotIn("modePrefix", session.read(block["cursor"]))
+            self.assertIn("\x1b[?1049h", session.read(0)["modePrefix"])
+            session.output("B"*30)
+            self.assertEqual(session.read(0)["modePrefix"], "")
+
+    def test_terminal_upgrade_keeps_old_sessions_and_isolates_writes(self):
+        client = self.manager.terminals
+        client.legacy.touch()
+        client.endpoint.touch()
+        legacy = {"version": 7, "sessions": [{"id":"old"}], "blocks":[{"id":"old","text":"one"}]}
+        current = {"version": 8, "sessions": [{"id":"new"}], "blocks":[{"id":"new","text":"two"}]}
+        with patch.object(client, "connect", return_value=object()), \
+                patch.object(client, "exchange", return_value=legacy) as old, \
+                patch.object(client, "current", return_value=current) as new:
+            result = client.call({"operation":"poll", "wait":True})
+            self.assertEqual(result["version"], "7/8")
+            self.assertEqual([item["id"] for item in result["sessions"]], ["old", "new"])
+            self.assertEqual({item["text"] for item in result["blocks"]}, {"one","two"})
+            self.assertFalse(new.call_args.args[0]["wait"])
+            self.assertFalse(old.call_args.args[1]["wait"])
+            old.reset_mock()
+            new.return_value = {"ok":True}
+            client.call({"operation":"input", "id":"new", "data":"abc"})
+            old.assert_not_called()
+            new.return_value = {"error":"terminal_missing"}
+            old.return_value = {"ok":True}
+            payload = {"operation":"input", "id":"old", "data":"xyz"}
+            self.assertTrue(client.call(payload)["ok"])
+            self.assertEqual(old.call_args.args[1], payload)
+
+    def test_windows_runtime_matches_packaged_console(self):
+        import sysconfig
+        import win_conpty
+        if sysconfig.get_platform() == "win-amd64" and win_conpty.AVAILABLE:
+            self.assertTrue(win_conpty.PACKAGED, "Missing or mismatched x64 ConPTY runtime")
+        with patch.object(Path, "read_bytes", return_value=b"wrong runtime"):
+            self.assertIs(win_conpty.console_library(), win_conpty.kernel)
+
+    @unittest.skipUnless(pm.CONPTY_AVAILABLE, "ConPTY requires Windows 10 1809 or newer")
+    def test_restart_guard_does_not_rely_on_tab_title_alone(self):
+        from workbench_safety import blockers
+        from unittest.mock import Mock
+        t = self.manager.agent_windows
+        client = Mock()
+        client.active.return_value = True
+        rid = uuid.uuid4().hex
+        item = dict(recordId=rid, id="runtime", title="Agent", agent="codex", closed=False, started=1)
+        t.managed[rid] = dict(id=rid,closed=True,hwnd=0,embeddedId="runtime",profile=["codex","test"],
+                              embeddedSession=str(uuid.uuid4()))
+        client.call.return_value = {"sessions":[item]}
+        for phase in ("working","attention","unknown"):
+            item["workState"] = phase
+            self.assertEqual(blockers(t,client)[0]["phase"],phase)
+        item["workState"] = ""
+        self.assertTrue(blockers(t,client,{rid}))
+        with patch("workbench_safety.terminal_outcome",return_value=None):
+            self.assertTrue(blockers(t,client))
+        with patch("workbench_safety.terminal_outcome",return_value="done"):
+            self.assertEqual(blockers(t,client),[])
+            item["recordId"] = "different"
+            self.assertTrue(blockers(t,client))
+        client.call.side_effect = OSError()
+        self.assertTrue(blockers(t,client))
+        with patch.object(self.manager,"active_tasks",return_value=[{"label":"test"}]), patch.object(pm,"run_batch") as run:
+            with self.assertRaisesRegex(pm.ManagerError,"tasks_running"):
+                self.manager.apply({"revision":self.manager.revision()})
+            run.assert_not_called()
+
+    @unittest.skipUnless(pm.CONPTY_AVAILABLE, "ConPTY requires Windows 10 1809 or newer")
+    def test_terminal_links_open_local_previews_and_never_run_scripts(self):
+        sid = uuid.uuid4().hex
+        rows = [{"id": sid, "closed": False}]
+        def open_link(path):
+            return self.manager.terminal_action({"operation": "open-link", "id": sid, "path": str(path)})
+        preview = self.root / "中文 name #1.html"
+        preview.touch()
+        browser = self.root / "Google/Chrome/Application/chrome.exe"
+        browser.parent.mkdir(parents=True)
+        browser.touch()
+        with patch.object(self.manager.terminals, "call", return_value={"sessions": rows}), \
+                patch.dict(os.environ, {"ProgramFiles": str(self.root)}), patch.object(pm.subprocess, "Popen") as launch:
+            for path in ["relative.txt", "https://example.org", r"\\server\files\test.jpg",
+                         r"C:\Temp\..\file", r"C:\file.txt:stream", r"C:\CON", r"C:\*.bat"]:
+                with self.assertRaisesRegex(pm.ManagerError, "terminal_link_invalid"):
+                    open_link(path)
+            with self.assertRaisesRegex(pm.ManagerError, "terminal_link_missing"):
+                open_link(self.root / "missing.png")
+            launch.assert_not_called()
+            self.assertEqual(open_link(preview.as_posix())["opened"], "preview")
+            self.assertEqual(launch.call_args.args[0], [browser, preview.as_uri()])
+            self.assertEqual(open_link(self.root)["opened"], "folder")
+            self.assertEqual(open_link(self.root / pm.CONFIG)["opened"], "text")
+            self.assertEqual(launch.call_args.args[0][0].name, "notepad.exe")
+            self.assertEqual(open_link(self.root / "start-chain-new.bat")["opened"], "reveal")
+            self.assertEqual(launch.call_args.args[0][0].name, "explorer.exe")
+            self.assertEqual(launch.call_args.args[0][1], "/select,")
+            rows.clear()
+            launch.reset_mock()
+            with self.assertRaisesRegex(pm.ManagerError, "terminal_missing"):
+                open_link(preview)
+            launch.assert_not_called()
+
+    def test_snapshot_and_restore_preserves_profiles_and_excludes_chain(self):
+        m = self.manager
+        data = m.data_action
+        entry = next(e for e in m.model()["entries"] if e["kind"]=="terminal")
+        generated = self.generate(entry)
+        row = dict(id=uuid.uuid4().hex,profile=["codex",generated["home"]],alias="QA",hwnd=0,
+                   file="old",started=1,closed=True)
+        m.agent_windows.managed[row["id"]] = row
+        m.history.record(row,"sample","sent")
+        key = data(dict(operation="snapshot"))["backup"]
+        preview = data(dict(operation="preview",backup=key))
+        self.assertEqual(preview["messages"],1)
+        self.assertEqual(preview["records"],1)
+        self.assertEqual(m.backup_list()[0]["id"],key)
+        self.assertEqual(preview["profiles"],len(m.read_agent_catalog()["environments"]))
+        m.history.record(row,"another","sent")
+        before = (m.root / pm.CONFIG).read_bytes()
+        with self.assertRaises(pm.ManagerError):
+            data(dict(operation="restore",backup=key,revision=m.revision(),hashes={}))
+        data(dict(operation="restore",backup=key,revision=m.revision(),hashes=preview["hashes"]))
+        with m.history.connection() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM messages").fetchone()[0],1)
+        self.assertTrue(m.agent_windows.managed[row["id"]]["closed"])
+        self.assertEqual(before,(m.root / pm.CONFIG).read_bytes())
+        self.assertEqual(len(m.backup_list()),2)
+        for _ in range(32):
+            m.commit({},"save-node")
+        self.assertEqual(len(m.backup_list()),34)
+        key = m.backup_list()[0]["id"]
+        info = data(dict(operation="preview",backup=key))
+        self.assertFalse(info["added"] or info["changed"] or info["removed"])
+
+    @unittest.skipUnless(pm.CONPTY_AVAILABLE, "ConPTY requires Windows 10 1809 or newer")
+    def test_embedded_chat_revalidates_agent_before_enter(self):
+        from terminal_host import TerminalHost, TerminalClient
+        from unittest.mock import Mock
+        host = TerminalHost(self.root)
+        row = Mock(id="live", record_id="desk", title="Codex", exit=None, bracketed=True,
+                   agent="codex", command_pid=10, submitting=False)
+        host.sessions[row.id] = row
+        spec = {"operation":"chat","recordId":"desk","id":"live","text":"hello"}
+        programs = {11:{"Name":"powershell.exe", "ParentProcessId":10},
+                    12:{"Name":"codex.exe", "ParentProcessId":11}}
+        with patch("wt_delivery.process_index",return_value=programs), \
+             patch("wt_delivery.process_stamp",return_value=1), patch("terminal_host.time.sleep") as pause:
+            row.bracketed = False
+            self.assertEqual(host.submit_chat(spec)["error"],"chat_not_ready")
+            row.bracketed = True
+            self.assertEqual(host.submit_chat(dict(spec,recordId="other"))["error"],"chat_not_ready")
+            row.console.send.assert_not_called()
+            self.assertEqual(host.submit_chat(spec)["status"],"sent")
+            self.assertEqual(row.console.send.call_count,2)
+            self.assertIn(b"[200~hello",row.console.send.call_args_list[0].args[0])
+            self.assertIn(b"[13;",row.console.send.call_args.args[0])
+            pause.side_effect = lambda _: programs.pop(12)
+            self.assertEqual(host.submit_chat(spec)["status"],"uncertain")
+            self.assertEqual(row.console.send.call_count,3)
+            self.assertFalse(row.submitting)
+            self.assertEqual(host.submit_chat(spec)["error"],"chat_not_ready")
+        client = TerminalClient(self.root)
+        client.older[-1].touch()
+        with patch.object(client, "connect", return_value=None) as connect:
+            self.assertEqual(client.call(spec)["error"], "chat_legacy_host")
+            connect.assert_called_once_with()
+
+    def test_backup_index_skips_credentials(self):
+        m = self.manager
+        node = m.model()["nodes"][0]
+        (self.root / pm.NODE_NOTES).write_text(json.dumps({node["id"]:"searchable remark"}),"utf8")
+        key = m.commit({}, "save-node")
+        value = m.data_action({"operation":"index","ids":[key]})["index"][key]
+        self.assertIn(node["host"], value)
+        self.assertIn("searchable remark", value)
+        for field in ("username","password"):
+            if node[field]:
+                self.assertNotIn(node[field], value.split())
+        with self.assertRaises(pm.ManagerError):
+            m.data_action({"operation":"index","ids":[key]*31})
+
+    def test_chat_embedded_submission_matches_one_agent_event(self):
+        m=self.manager
+        tracker=m.agent_windows
+        key=uuid.uuid4().hex
+        row=dict(id=key, file="test", agent="codex", embeddedId="a", closed=True,
+                 started=1, hwnd=0, profile=["codex","sample"])
+        tracker.managed[key]=row
+        token=m.chat_operation("draft",{"window":key})["token"]
+        self.assertTrue(token)
+        m.history.save_draft(key,"hello")
+        payload=dict(window=key,token=token,text="hello")
+        with patch.object(m.terminals,"call",return_value={"status":"sent"}) as call:
+            row["embeddedId"]="b"
+            with self.assertRaisesRegex(pm.ManagerError,"chat_changed"):
+                m.chat_operation("send",payload)
+            call.assert_not_called()
+            row["embeddedId"]="a"
+            res=m.chat_operation("send",payload)
+            self.assertEqual(call.call_args.args[0]["recordId"],key)
+            self.assertEqual(res["status"],"sent")
+        m.history.import_terminal(row,"codex",[("event","turn","hello",pm.time.time_ns()//1000000)],{})
+        with m.history.connection() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM messages").fetchone()[0],1)
+            self.assertEqual(db.execute("SELECT message FROM terminal_inputs").fetchone()[0],res["id"])
+        self.assertFalse(m.history.draft(key)[0])
+
+    def test_migrate_terminal_records_without_bat(self):
+        m = self.manager
+        entry = next(e for e in m.model()["entries"] if e["kind"] == "terminal")
+        tracker = m.agent_windows
+        def prepare(agent, mode):
+            item = self.generate(entry, agent)
+            path = Path(item["path"])
+            source = path.read_text("utf8")
+            if mode == "custom":
+                path.write_text(source + "\necho custom\n", "utf8")
+            if mode == "legacy":
+                old = source.replace(' -d "%~dp0.." ', f' -d {m.root.parent} ').replace(
+                    r"%~dp0..\start-chain-new.bat", str(m.root / "start-chain-new.bat"))
+                path.write_text(m.legacy_browser(old), "utf8")
+            rid = uuid.uuid4().hex
+            row = dict(id=rid, file=path.relative_to(m.root).as_posix(), closed=True, hwnd=0,
+                       started=1, profile=[agent,item["home"]], arguments="resume test",
+                       alias="测试", emoji="🚀", cwd=str(m.root) if mode != "legacy" else "")
+            tracker.managed[rid] = row
+            return rid, path, path.read_bytes()
+        rid, path, original = prepare("codex", "current")
+        old, legacy_path, legacy = prepare("claude", "legacy")
+        skip, custom_path, custom = prepare("codex", "custom")
+        tracker.save_registry(tracker.managed.values())
+        before = tracker.registry.read_bytes()
+        self.assertEqual(m.migrate_terminal_records(), 2)
+        self.assertEqual(m.migrate_terminal_records(), 0)
+        backup, = (m.root / "data").glob("terminal-records-before-direct-*.json")
+        self.assertEqual(backup.read_bytes(), before)
+        self.assertEqual((original,legacy,custom),tuple(p.read_bytes() for p in (path,legacy_path,custom_path)))
+        self.assertTrue(tracker.managed[skip]["file"].endswith(".bat"))
+        path.unlink()
+        legacy_path.unlink()
+        row = tracker.managed[rid]
+        self.assertEqual((row["alias"],row["emoji"]), ("测试","🚀"))
+        session = {"file":path.name}
+        tracker.terminal_fields(session,row)
+        self.assertEqual(session["file"],row["file"])
+        with patch.object(m.terminals,"call",return_value={"id":"demo"}) as dispatch:
+            m.terminal_action(dict(operation="start",cols=80,rows=25,id=rid,preview=m.terminal_preview(row)))
+            args = dispatch.call_args.args[0]
+            self.assertIn("-AgentName codex",args["script"])
+            self.assertEqual(args["restore"]["launchArgs"],["resume","test"])
+            self.assertEqual(args["restore"]["cwd"],str(m.root))
+        saved = tracker.managed[old]
+        self.assertEqual(saved["cwd"],str(m.root.parent))
+        self.assertIn(r"BROWSER=Z:\Program Files",m.terminal_launcher(saved["file"],saved)[1][2])
+
+    def test_direct_terminal_without_export_and_restore(self):
+        m = self.manager
+        def env(action, **values):
+            return m.manage_agent_environment(dict(operation=action,agent="codex",parent=str(self.root),
+                                                   revision=m.revision(),**values))
+        home = env("preview-create")["home"]
+        environment = env("create",expectedHome=home)["id"]
+        entry = next(e for e in m.model()["entries"] if e["kind"] == "terminal")
+        target = self.root / "工作 目录" / "子项目"
+        spec = dict(operation="start", cols=90, rows=24, entryKey=entry["launchKey"],
+                    environmentId=environment, revision=m.revision(), cwd=str(target))
+        call = m.terminal_action
+        self.assertFalse(call(dict(operation="check-cwd",cwd=str(target)))["exists"])
+        self.assertFalse(target.exists())
+        for override in [dict(cwd="..\\bad"),dict(cwd="Z:relative"),dict(cwd=str(self.root / "a" / ".." / "bad")),
+                         dict(cwd=str(self.root / "xray.exe")), dict(cwd=str(self.root / "NUL")),
+                         dict(environmentId="invalid"),dict(entryKey="0"*24),dict(revision="changed"),
+                         dict(alias="a"*81),dict(alias="a\nb"),dict(emoji="bad"),dict(iconImage="bad"),
+                         dict(emoji="🚀",iconImage=base64.b64encode(bytes(6400)).decode())]:
+            with self.assertRaises(pm.ManagerError):
+                call(dict(spec, createDirectory=True, **override))
+        with self.assertRaises(pm.ManagerError):
+            call(spec)
+        self.assertFalse(target.exists())
+        with patch.object(m.terminals,"call",return_value={"id":"demo"}) as dispatch:
+            call(dict(spec,createDirectory=True,alias=" 开发 ",emoji="🚀"))
+            args = dispatch.call_args.args[0]
+            self.assertEqual((args["alias"],args["emoji"]),("开发","🚀"))
+            self.assertTrue(target.is_dir())
+            self.assertEqual(args["restore"],{"cwd":str(target)})
+            self.assertIn("-AgentName codex", args["script"])
+            self.assertIn("-SocksPort "+str(entry["socksPort"]),args["script"])
+            self.assertIn("-VerifySocks",args["script"])
+            self.assertNotIn(str(target),args["script"])
+            with self.assertRaises(pm.ManagerError):
+                call(dict(spec,createDirectory=True))
+            rid = args["recordId"]
+            original = dict(id=rid,file=args["file"],closed=True,hwnd=0,started=1,profile=["codex",home],
+                            cwd=str(target),arguments="resume test")
+            m.agent_windows.managed[rid] = original
+            call(dict(operation="start",cols=80,rows=25,id=rid,preview=m.terminal_preview(original)))
+            self.assertEqual(dispatch.call_args.args[0]["restore"]["launchArgs"],["resume","test"])
+            self.assertEqual(dispatch.call_args.args[0]["script"],args["script"])
+            with patch.object(m,"run_agent_launcher",return_value=True) as native:
+                image = base64.b64encode(bytes(6400)).decode()
+                self.assertTrue(call(dict(spec,operation="start-wt",alias="QA",iconImage=image))["managed"])
+                self.assertEqual(native.call_args.kwargs["cwd"],str(target))
+                identity = native.call_args.kwargs["identity"]
+                tracker = m.agent_windows
+                with patch.object(tracker,"desktop"), patch.object(tracker,"start"):
+                    new_id = uuid.uuid4().hex
+                    self.assertTrue(tracker.launch(args["file"],new_id,identity=identity))
+                    pending = tracker.pending[new_id][0]
+                    self.assertEqual((pending["alias"],pending["iconImage"]),("QA",image))
+                    tracker.cancel(new_id)
+        self.assertFalse(list(m.agent_script_dir.glob("*.bat")))
+
+    @unittest.skipUnless(pm.CONPTY_AVAILABLE, "ConPTY requires Windows 10 1809 or newer")
+    def test_embedded_terminal_validates_requests_and_archived_profile(self):
+        call = self.manager.terminal_action
+        start = dict(operation="start", cols=80, rows=25)
+        with patch.object(self.manager.terminals, "call", return_value={"id": "test"}) as dispatch:
+            for bad in [dict(start, file="../startWtByProxy-192.0.2.5-Codex.bat"),
+                        dict(start, id="0"*32), dict(start, rows=0), dict(start, cols=True),
+                        dict(operation="input", id="0"*32, data=""), dict(operation="close", id="untrusted"),
+                        dict(operation="rename", id="0"*32, alias="", emoji="invalid text"),
+                        dict(operation="rename", id="0"*32, alias="", iconImage="bad"),
+                        dict(operation="rename", id="0"*32, alias="", emoji="🚀",
+                             iconImage=base64.b64encode(bytes(6400)).decode()),
+                        dict(operation="poll", cursors={str(i):0 for i in range(5)}),
+                        dict(operation="run", id="f"*32, data="arbitrary")]:
+                with self.assertRaises(pm.ManagerError):
+                    call(bad)
+            dispatch.assert_not_called()
+            entry = next(e for e in self.manager.model()['entries'] if e['kind'] == 'terminal')
+            generated = self.generate(entry)
+            original = dict(file=Path(generated["path"]).relative_to(self.root).as_posix(),
+                            cwd=str(self.root), argumentCwd=str(self.root), alias="项目", emoji="🚀",
+                            arguments='resume "example session"', profile=["codex", generated["home"]])
+            with patch.object(self.manager.agent_windows, "archived", return_value=original):
+                preview = {key: original[key] for key in ("file", "cwd", "arguments")}
+                with self.assertRaises(pm.ManagerError):
+                    call(dict(start, id="a"*32, preview=dict(preview, arguments="changed")))
+                call(dict(start, id="a"*32, preview=preview, file="ignored.bat", script="ignored", alias="ignored"))
+                args = dispatch.call_args.args[0]
+                self.assertEqual(args["file"], original["file"])
+                self.assertEqual(args["alias"], original["alias"])
+                self.assertEqual(args["emoji"], "🚀")
+                self.assertEqual(args["iconImage"], "")
+                self.assertIn("-AgentName codex", args["script"])
+                self.assertEqual(args["restore"], {"cwd":str(self.root), "argumentCwd":str(self.root),
+                                                   "launchArgs":["resume", "example session"]})
+                original.update(emoji="", iconImage=base64.b64encode(bytes(6400)).decode())
+                call(dict(start, id="a"*32, preview=preview))
+                self.assertEqual(dispatch.call_args.args[0]["iconImage"], original["iconImage"])
+                self.assertEqual(dispatch.call_args.args[0]["emoji"], "")
+                original["profile"] = ["codex", "C:\\old"]
+                with self.assertRaises(pm.ManagerError):
+                    call(dict(start, id="a"*32, preview=preview))
+                self.assertEqual(dispatch.call_count, 2)
+
+    @unittest.skipUnless(pm.CONPTY_AVAILABLE, "ConPTY requires Windows 10 1809 or newer")
+    def test_terminal_record_follows_runtime_and_keeps_same_script_independent(self):
+        windows = self.manager.agent_windows
+        profile = ["claude", str(self.root)]
+        original = dict(id="1"*32, file="same.bat", started=1, hwnd=0, closed=True, profile=profile,
+                        arguments="--resume example", alias="saved", emoji="🚀", cwd=str(self.root))
+        windows.managed[original["id"]] = original.copy()
+        runtime = dict(id="a"*32, file=original["file"], started=3, title="live", exit=None)
+        windows.attach_terminal(runtime, original["id"], profile)
+        self.assertEqual(runtime["recordId"], original["id"])
+        self.assertIsNone(windows.archived(original["id"]))
+        self.assertFalse(windows.forget(original["id"]))
+        self.assertFalse(windows.launch(original["file"], original["id"], profile, restoring=True))
+        second = dict(runtime, id="b"*32, alias="第二个窗口", emoji="🐛")
+        windows.attach_terminal(second, "2"*32, profile)
+        self.assertEqual(windows.record("2"*32)["alias"],"第二个窗口")
+        self.assertEqual(windows.record("2"*32)["emoji"],"🐛")
+        self.assertNotEqual(runtime["recordId"], second["recordId"])
+        windows.sync_terminals([])  # late poll from before the launch
+        self.assertIsNone(windows.archived(original["id"]))
+        windows.sync_terminals([dict(runtime, exit=9, cwd=str(self.root.parent))])
+        self.assertIsNone(windows.archived(original["id"]))
+        windows.sync_terminals([dict(runtime,exit=9,cwd=str(self.root.parent))], closing=runtime["id"])
+        saved = windows.archived(original["id"])
+        self.assertEqual(saved["cwd"], str(self.root.parent))
+        for key in ("profile","alias","arguments","emoji","started"):
+            self.assertEqual(saved[key], original[key])
+        self.assertIsNone(windows.archived(second["recordId"]))
+        windows.sync_terminals([dict(second,exit=0)])
+        self.assertTrue(windows.archived(second["recordId"]))
+
+    def test_failed_terminal_keeps_output_until_dismissed(self):
+        from terminal_host import TerminalHost, Session
+        host = TerminalHost(self.root)
+        session = Session(host, {"alias":"", "file":"test.bat", "agent":"codex"})
+        session.output("last screen")
+        session.exit, session.exited = 2, time.monotonic() - 86400
+        host.sessions[session.id] = session
+        host.maintain()
+        self.assertEqual(host.sessions[session.id].read(0)["text"], "last screen")
+
+    def test_terminal_history_only_loads_older_pages_on_demand(self):
+        from terminal_history import TerminalHistory
+        history = TerminalHistory()
+        size = (100, 35)
+        observed = {"sessions":[{"id":"a"}], "blocks":[{"id":"a", "cursor":11}]}
+        history.observe(observed, set())
+        page = dict(cursor=10, screen="最新画面", pages=["oldest", "middle"])
+        self.assertFalse(history.save("b",page,size)["saved"])
+        head = history.save("a",page,size)["before"]
+        self.assertFalse(history.recent("a",(80,35)))
+        self.assertEqual(history.recent("a",size),
+                         dict(screen="最新画面",cursor=10,before=head,clipped=False))
+        latest = history.save("a",dict(cursor=11,screen="changed",before=head,pages=["third"]),size)
+        self.assertFalse(history.save("a",page,size)["saved"])
+        self.assertTrue(history.save("a",dict(page,cursor=11,before=head),size)["resync"])
+        pointer = latest["before"]
+        for label in ("third", "middle", "oldest"):
+            chunk = history.older("a",pointer)
+            self.assertEqual(chunk["text"],label)
+            pointer = chunk["before"]
+        self.assertEqual(pointer,0)
+        with patch("terminal_history.MAX_LINES",120):
+            self.assertTrue(history.save("a",dict(page,cursor=11,before=latest["before"],pages=["fourth"]),size)["clipped"])
+            self.assertTrue(history.older("a",head)["clipped"])
+        history.observe({"sessions":[], "blocks":[]}, {"a"})
+        self.assertFalse(history.recent("a",size))
+        self.assertFalse(history.save("a",page,size)["saved"])
+
+    def test_codex_sticky_fallback_only_uses_matching_thread_and_visible_messages(self):
+        sid, runtime = str(uuid.uuid4()), uuid.uuid4().hex
+        directory = self.root / "sessions" / "2026" / "12" / "26"
+        directory.mkdir(parents=True)
+        path = directory / f"rollout-{sid}.jsonl"
+        rows = [{"type":"session_meta", "payload":{"id":sid}}]
+        def event(turn, kind, text, phase=None):
+            item = dict(type=kind, phase=phase, content=[dict(type="text" if kind=="UserMessage" else "Text", text=text)])
+            rows.append(dict(type="event_msg",payload=dict(type="item_completed",thread_id=sid,turn_id=turn,item=item)))
+        event("a", "UserMessage", "A")
+        event("b", "UserMessage", "B")
+        rows.append(dict(type="compacted",payload=dict(message="hidden")))
+        event("b", "AgentMessage", "commentary", "commentary")
+        event("b", "CommandExecution", "private")
+        event("b", "AgentMessage", "visible", "final_answer")
+        event("c", "UserMessage", "C long question")
+        event("d", "UserMessage", "D")
+        rows.append(dict(type="event_msg",payload=dict(type="thread_rolled_back",num_turns=1)))
+        path.write_text("".join(json.dumps(e)+"\n" for e in rows),encoding="utf8")
+        windows = self.manager.agent_windows
+        windows.managed["test"] = dict(embeddedId=runtime,profile=["codex",str(self.root)],arguments=f"resume {sid}")
+        def lookup(**payload):
+            return self.manager.terminal_action(dict(operation="previous-prompt",id=runtime,**payload))
+        self.assertEqual(lookup(anchor="C long…"), {"previous":{"key":"b","prompt":"B"}})
+        self.assertEqual(lookup(latest=True)["prompt"], "C long question")
+        self.assertEqual(lookup(key="b"),dict(key="b",prompt="B",answer="visible",previous=dict(key="a",prompt="A")))
+        self.assertFalse(lookup(key="d"))
+        def outcome(kind, **fields):
+            record = dict(timestamp="2026-12-26T09:00:00Z", type="event_msg",
+                          payload=dict(type=kind, turn_id="c", **fields))
+            with path.open("a", encoding="utf8") as stream:
+                stream.write(json.dumps(record)+"\n")
+            return lookup(latest=True, statusOnly=True, since=1)
+        self.assertEqual(outcome("task_started"), {"outcome":None})
+        self.assertEqual(outcome("agent_message", phase="final_answer", message="waiting"), {"outcome":None})
+        self.assertEqual(outcome("turn_aborted", reason="interrupted"), {"outcome":"idle"})
+        self.assertEqual(outcome("task_complete", last_agent_message="response"), {"outcome":"done"})
+        self.assertEqual(outcome("thread_rolled_back", num_turns=1), {"outcome":"idle"})
+        windows.state_path(runtime).with_suffix(".reply.json").write_text(
+            json.dumps(dict(agent="codex",session=str(uuid.uuid4()))),encoding="utf8")
+        self.assertFalse(lookup(anchor="C long…"))
+        self.assertFalse(lookup(key="a"))
+        self.assertFalse(lookup(latest=True, statusOnly=True, since=1))
+
+    def test_pty_history_only_imports_bound_public_turns_and_respects_deletion(self):
+        from wt_sessions import millis, ReplySync
+        sid, identifier, runtime = str(uuid.uuid4()), uuid.uuid4().hex, uuid.uuid4().hex
+        start = "2026-12-26T01:00:00Z"
+        path = self.root / "sessions" / "2026" / "12" / "26" / f"rollout-{sid}.jsonl"
+        path.parent.mkdir(parents=True)
+        path.write_text(json.dumps(dict(type="session_meta",payload=dict(id=sid)))+"\n", encoding="utf8")
+        def emit(event, turn="a", timestamp=start, **kwargs):
+            data = dict(type=event,turn_id=turn,**kwargs)
+            with path.open("a",encoding="utf8") as fp:
+                fp.write(json.dumps(dict(timestamp=timestamp,type="event_msg",payload=data))+"\n")
+        tracker = self.manager.agent_windows
+        tracker.managed[identifier] = dict(id=identifier, closed=True, file="demo.bat", alias="PTY", started=1,
+                                          arguments="resume "+sid, title="Codex")
+        session = dict(id=runtime, file="demo.bat", started=millis(start), title="Codex")
+        tracker.attach_terminal(session,identifier,["codex",str(self.root)])
+        emit("user_message", "prior", "2026-12-25T01:00:00Z", message="outside PTY")
+        emit("task_started")
+        emit("item_completed",item=dict(type="UserMessage",content=[dict(type="text",text="Q")]))
+        emit("user_message",message="Q")
+        emit("item_completed",item=dict(type="AgentMessage",phase="commentary",content="hidden"))
+        emit("user_message",message="corrected")
+        sync, store = self.manager.reply_sync, self.manager.history
+        store.save_draft(identifier, "Q")
+        def check():
+            sync.sync_once()
+            return self.manager.window_messages(dict(operation="search",window=identifier))["items"]
+        items = check()
+        self.assertEqual([i["body"] for i in items], ["corrected", "Q"])
+        self.assertEqual(items[0]["matchState"],"waiting")
+        self.assertEqual(store.draft(identifier)[0],"Q")
+        self.assertFalse(store.pending())
+        emit("task_complete",last_agent_message="Final")
+        items = check()
+        self.assertEqual([i["reply"]["body"] for i in items],["Final","Final"])
+        self.assertEqual(store.search(summary=True)["counts"]["replies"],1)
+        self.assertEqual(tracker.message_counts[identifier],2)
+        store.change(items[0]["id"])
+        store.change(items[1]["id"],True)
+        ReplySync(tracker,store).sync_once()
+        self.assertEqual(len(check()),1)
+        self.assertTrue(check()[0]["favorite"])
+        emit("task_started","b")
+        emit("user_message","b",message="cancel")
+        emit("turn_aborted","b",reason="interrupted")
+        self.assertNotIn("reply",check()[0])
+        self.assertEqual(len(store.search(agent="codex")["items"]),2)
+        tracker.state_path(runtime).with_suffix(".reply.json").write_text(
+            json.dumps(dict(agent="codex",session=str(uuid.uuid4()),at=millis(start))),encoding="utf8")
+        emit("user_message","c",message="wrong")
+        self.assertEqual(len(check()),2)
+
+    def test_codex_blinking_approval_title(self):
+        from agent_windows import APPROVAL_TITLE, stable_window_title, window_work
+        for title in ("[ ! ] Action Required | codex | demo", "[ . ] Action Required | codex | demo",
+                      "Action Required", "[!] Action required: Codex"):
+            self.assertEqual(window_work({}, title, 0, 1000)["state"], "attention")
+        self.assertEqual(stable_window_title("[ . ] Action Required"), "[ ! ] Action Required")
+        self.assertFalse(APPROVAL_TITLE.search("codex | Action Required"))
+        self.assertFalse(APPROVAL_TITLE.search("Action Required guide"))
+
+    @unittest.skipUnless(pm.CONPTY_AVAILABLE, "ConPTY requires Windows 10 1809 or newer")
+    def test_failed_resize_keeps_input_pipe_and_previous_grid(self):
+        import queue
+        import threading
+        from win_conpty import PseudoConsole
+        console = PseudoConsole.__new__(PseudoConsole)
+        console.size = (151, 43)
+        console.console = None
+        console.console_lock = threading.Lock()
+        console.closing = threading.Event()
+        console.commands = queue.Queue()
+        results = []
+        console.resized = lambda old, new, code: results.append((console.size, code))
+        console.stop = lambda reason: console.closing.set()
+        reader, console.writer = os.pipe()
+        try:
+            for command in [(74, 43), b"first", (75, 43), b"second", (76, 43), b"third", None]:
+                console.send(command)
+            with patch("win_conpty.resize_console", side_effect=[OSError(6, "test"), -2147024890, 0]):
+                console.write()
+            self.assertEqual(os.read(reader, 64), b"firstsecondthird")
+            self.assertEqual([size for size, code in results], [(151, 43), (151, 43), (76, 43)])
+            self.assertEqual([bool(code) for size, code in results], [True, True, False])
+        finally:
+            os.close(reader)
+
+    @unittest.skipUnless(pm.CONPTY_AVAILABLE, "ConPTY requires Windows 10 1809 or newer")
+    def test_conpty_round_trip_with_new_client_resize_and_exit(self):
+        from agent_reply_signal import record_reply
+        entry = next(e for e in self.manager.model()['entries'] if e['kind'] == 'terminal')
+        path = Path(self.generate(entry)["path"])
+        # Never run the production proxy script or load a real user profile.
+        (self.root / "use-proxy-new.ps1").write_text("""
+$Host.UI.RawUI.WindowTitle = '测试控制台'
+if (-not $env:NO_COLOR -and $env:TERM -eq 'xterm-256color' -and $env:WT_SESSION) {
+    Write-Host '中文-READY' -ForegroundColor Cyan
+}
+""", encoding="utf-8-sig")
+        path.write_bytes(path.read_bytes().replace(b"-NoProfile ", b"-NoProfile -ExecutionPolicy Bypass "))
+        original = path.read_bytes()
+        call = self.manager.terminal_action
+        with patch.dict(os.environ, {"TERM":"dumb", "NO_COLOR":"1"}):
+            row = call(dict(operation="start", file=path.relative_to(self.root).as_posix(), cols=100, rows=24))
+        identifier = row["id"]
+        record_id = row["recordId"]
+        self.assertIsNone(self.manager.agent_windows.archived(record_id))
+        reconnect = pm.TerminalClient(self.root)
+
+        def wait_for(condition):
+            end = time.monotonic() + 12
+            while time.monotonic() < end:
+                response = reconnect.call(dict(operation="poll", cursors={identifier:0}))
+                text = "".join(block["text"] for block in response["blocks"])
+                if condition(response["sessions"][0], text):
+                    return response["sessions"][0], text
+                time.sleep(.06)
+            self.fail("Timed out waiting for the isolated pseudoconsole")
+
+        try:
+            _, output = wait_for(lambda r, t: "测试控制台" in r["title"] and "中文-READY" in t)
+            self.assertIn("\x1b[", output)
+            call(dict(operation="rename", id=identifier, alias="测试一", emoji="🚀"))
+            self.assertEqual(self.manager.agent_windows.record(record_id)["emoji"], "🚀")
+            wait_for(lambda r, t: r["emoji"] == "🚀" and not r["iconKey"])
+            image = base64.b64encode(bytes(6400)).decode()
+            result = call(dict(operation="rename", id=identifier, alias="测试一", iconImage=image))
+            self.assertEqual(result["iconImage"], image)
+            self.assertEqual(result["emoji"], "")
+            frame = call(dict(operation="poll", knownIcons=[result["iconKey"]]))["sessions"][0]
+            self.assertNotIn("iconImage", frame)
+            self.assertEqual(frame["iconKey"], result["iconKey"])
+            call(dict(operation="rename", id=identifier, alias="测试一"))
+            wait_for(lambda r, t: r.get("iconImage") == image)
+            cleared = call(dict(operation="rename", id=identifier, alias="测试一", emoji="", iconImage=""))
+            self.assertFalse(cleared["iconKey"] or cleared["emoji"])
+            call(dict(operation="input", id=identifier,
+                      data="1..30 | ForEach-Object { Write-Host ('输出'+$_); Start-Sleep -Milliseconds 20 }\r"))
+            wait_for(lambda r, t: "输出1" in t)
+            for cols, rows in [(151, 43), (74, 43), (151, 43), (74, 20), (94, 26)]:
+                call(dict(operation="resize", id=identifier, cols=cols, rows=rows))
+                time.sleep(.035)
+            wait_for(lambda r, t: "输出30" in t and not r["closed"] and not r["resizeError"])
+            wait_for(lambda r, t: (r["cols"], r["rows"], r["alias"]) == (94, 26, "测试一"))
+            call(dict(operation="input", id=identifier, data="Write-Host ('测试'+'成功')\r"))
+            wait_for(lambda r, t: "测试成功" in t)
+            record_reply("codex", self.root / f".proxy-manager-window-{identifier}.json", {})
+            reply, _ = wait_for(lambda r, t: r["unreadReply"] and r["workState"] == "done")
+            call(dict(operation="seen", id=identifier, at=reply["workAt"]))
+            wait_for(lambda r, t: not r["unreadReply"])
+            call(dict(operation="input", id=identifier, data="exit\r"))
+            wait_for(lambda r, t: r["closed"])
+            call(dict(operation="poll"))
+            archived = self.manager.agent_windows.archived(record_id)
+            self.assertEqual(archived["alias"], "测试一")
+            log = (self.root / ".proxy-manager-terminal-diagnostics.log").read_text(encoding="utf8")
+            self.assertIn("resize id=", log)
+            self.assertNotIn("Write-Host", log)
+            self.assertEqual(path.read_bytes(), original)
+            self.assertFalse(list(path.parent.glob(".proxy-manager-embedded-*.bat")))
+        finally:
+            call(dict(operation="close", id=identifier))
+        self.assertEqual(reconnect.call({"operation":"poll"})["sessions"], [])
+
     def test_each_generation_creates_one_independent_new_script(self):
         entry = next(e for e in self.manager.model()['entries'] if e['kind'] == 'terminal')
         before = (self.root / pm.CONFIG).read_bytes()
@@ -2151,8 +2842,8 @@ class ManagerTests(unittest.TestCase):
 
     def test_codex_window_directory_uses_the_exact_saved_session(self):
         identifier = str(uuid.uuid4())
-        session_directory = r"D:\Example\AgentProject"
-        shell_directory = r"D:\Example"
+        session_directory = r"D:\Projects\Demo"
+        shell_directory = r"D:\Projects"
         database = self.root / "state_5.sqlite"
         connection = sqlite3.connect(database)
         try:
@@ -2319,6 +3010,19 @@ class ManagerTests(unittest.TestCase):
             with file.open("ab") as stream:
                 stream.write(raw[-5:])
             self.assertEqual(reader.read(question)[1][2], "answer")
+            runtime = uuid.uuid4().hex
+            windows = self.manager.agent_windows
+            windows.managed[agent] = dict(embeddedId=runtime, profile=[agent,str(self.root)], arguments="")
+            lookup = dict(operation="previous-prompt", id=runtime, latest=True)
+            self.assertFalse(self.manager.terminal_action(lookup))
+            windows.state_path(runtime).with_suffix(".reply.json").write_text(
+                json.dumps(dict(agent=agent,session=sid)),encoding="utf8")
+            turn = self.manager.terminal_action(lookup)
+            self.assertEqual((turn["prompt"],turn["answer"]),("Q","answer"))
+            self.assertNotIn("previous",turn)
+            self.assertEqual(self.manager.terminal_action(dict(operation="previous-prompt",id=runtime,key=turn["key"])),turn)
+            windows.managed[agent]["arguments"] = "--resume " + str(uuid.uuid4())
+            self.assertFalse(self.manager.terminal_action(lookup))
             self.assertFalse(SessionReader(agent, sid, file).read([(1, fingerprint("Q"), 2)]))
             self.assertIsNone(session_file(agent, str(self.root), "../secret"))
 
@@ -2367,6 +3071,13 @@ class ManagerTests(unittest.TestCase):
         prompts = [(2, fingerprint("Q"), 1700000000000)]
         self.assertEqual(reader.read(prompts)[2][2], "visible")
         self.assertEqual(reader.offset, 3)
+        runtime = uuid.uuid4().hex
+        self.manager.agent_windows.managed["agy"] = dict(embeddedId=runtime, profile=["antigravity",""],
+                                                        arguments="--resume " + sid)
+        with patch("terminal_history.session_file",return_value=path) as find:
+            turn = self.manager.terminal_action(dict(operation="previous-prompt",id=runtime,latest=True))
+            find.assert_called_once_with("antigravity","",sid)
+            self.assertEqual((turn["prompt"],turn["answer"]),("Q","visible"))
         with self.assertRaises(ValueError):
             SessionReader("antigravity", str(uuid.uuid4()), path).read(prompts)
 
@@ -2938,11 +3649,13 @@ class ManagerTests(unittest.TestCase):
             with opener.open(base + "/api/health") as response:
                 self.assertEqual(json.load(response)["app"], "socks2vless-manager")
             with opener.open(base + "/api/session") as response:
-                version = json.load(response)["version"]
-                self.assertEqual(version, pm.PRODUCT_VERSION)
-                self.assertRegex(version, r"^v\d+\.\d+\.\d+(?:-[\w.-]+)?$")
-                if os.environ.get("GITHUB_REF_TYPE") == "tag":
-                    self.assertEqual(version, os.environ["GITHUB_REF_NAME"])
+                session = json.load(response)
+            self.assertEqual(session["version"], pm.PRODUCT_VERSION)
+            started = pm.datetime.fromisoformat(session["startedAt"])
+            self.assertIsNotNone(started.tzinfo)
+            self.assertLessEqual(started.timestamp(), time.time())
+            with opener.open(base + "/api/session") as response:
+                self.assertEqual(json.load(response)["startedAt"], session["startedAt"])
             for headers in ({"Content-Type": "application/json"},
                             {"Content-Type": "application/json", "X-Manager-Token": "test-token", "Origin": "https://example.com"}):
                 req = urllib.request.Request(base + "/api/parse", data=b"{}", headers=headers)

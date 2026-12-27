@@ -16,6 +16,7 @@ import secrets
 import shutil
 import socket
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -38,13 +39,20 @@ from agent_windows import (
 from antigravity_acp import APP_DATA_DIR as ACP_DATA_DIR
 from wt_messages import MessageHistory
 import wt_delivery
+from terminal_host import TerminalClient, dimensions, embedded_script
+from terminal_history import TerminalHistory, terminal_navigation
+from win_conpty import AVAILABLE as CONPTY_AVAILABLE
 from wt_sessions import ReplySync
+from workbench_safety import blockers
+import workbench_data
+import workbench_onboarding as onboarding
 from workbench_diagnostics import Diagnostics, trace_event
 from null_browser import (
     ASSOCSTR_EXECUTABLE, ASSOCSTR_PROGID, NullBrowser, NullBrowserError, is_null_browser, query_association,
 )
 
 ROOT = Path(__file__).resolve().parent
+PRODUCT_VERSION = "v0.5.0"
 CONFIG = "chain-new.json"
 AGENT_CONFIG = "agent-homes.json"
 AGENT_ENVIRONMENTS = "agent-environments.json"
@@ -66,7 +74,6 @@ DEFAULT_PORT = 18765
 DEFAULT_CORE = Path(r"D:\v2rayN-With-Core\bin\Xray\xray.exe")
 CORE_PATH_FILE = "chain-new.xray-path"
 PRODUCT_NAME = "Agent环境管理器"
-PRODUCT_VERSION = "v0.4.0"
 PRODUCT_ICON = ROOT / "static" / "img" / "ai-environment-manager.ico"
 UPSTREAM_TAG = "v2rayn"
 UPSTREAM_TEST_RESULTS = "upstream-test-results.json"
@@ -412,11 +419,24 @@ class Manager:
         self.null_browser = NullBrowser()
         self.upstream_verification = None
         self.window_composer = None
+        self.terminals = TerminalClient(self.root)
+        self.terminal_history = TerminalHistory()
+        self.terminal_records_lock = threading.RLock()
+        self.legacy_directory_check = 0
+        self.recent_submissions = {}
         self.inline_delivery = threading.Lock()
         self.window_language = "zh"
         self.agent_windows = AgentWindows(self.root / ".proxy-manager-agent-windows.json",
                                           lambda path, data: atomic_write(path, encode_json(data)), terminal_tab_titles)
         self.agent_windows.reply_observer = self.notify_agent_reply
+        attached = self.agent_windows.attached_terminals()
+        if attached:
+            try:
+                active = self.terminals.call({"operation":"poll"})
+                if "sessions" in active:
+                    self.agent_windows.sync_terminals(active["sessions"], reconcile=attached)
+            except (OSError, EOFError):
+                pass  # A temporarily unavailable host must not release a live record.
         self.history = MessageHistory(self.root)
         self.reply_sync = ReplySync(self.agent_windows, self.history)
         self.node_display_cache = None
@@ -561,7 +581,7 @@ class Manager:
         except FileNotFoundError:
             return {}
 
-    def model(self, config=None):
+    def model(self, config=None, *, include_launchers=True):
         config = self.load() if config is None else config
         notes = self.node_notes()
         nodes, entries = [], []
@@ -609,7 +629,8 @@ class Manager:
             node_map[entry["nodeId"]]["entries"].append(entry["id"])
         stems = self.agent_launcher_stems(nodes, entries)
         agent_scripts = []
-        for path in [*self.script_files(), *self.agent_script_dir.glob(f"{SCRIPT_PREFIX}*.bat")]:
+        paths = [*self.script_files(), *self.agent_script_dir.glob(f"{SCRIPT_PREFIX}*.bat")] if include_launchers else ()
+        for path in paths:
             launcher = self.read_agent_launcher(path) if is_agent_export(path.name) else None
             if launcher:
                 agent, _, _, info = launcher
@@ -617,6 +638,9 @@ class Manager:
                 agent_scripts.append((added_at, path, agent))
         agent_scripts.sort(key=lambda item: (item[0], str(item[1])))
         for entry in entries:
+            if entry["kind"] == "terminal":
+                identity = json.dumps([entry["nodeId"], entry["id"]]).encode()
+                entry["launchKey"] = hashlib.sha256(identity).hexdigest()[:24]
             entry["launcherStem"] = stems.get(entry["id"])
             entry["agentScriptAgents"] = {str(path.relative_to(self.root)): agent for _, path, agent in agent_scripts
                                           if entry["launcherStem"] and path.name.startswith(entry["launcherStem"] + "-")}
@@ -670,12 +694,16 @@ class Manager:
 
     @staticmethod
     def chat_token(row):
-        value = (row["id"], row.get("hwnd"), row.get("stateToken"), row.get("started"),
+        value = (row["id"], row.get("hwnd"), row.get("stateToken"), row.get("started"), row.get("embeddedId"),
                  wt_delivery.background_agent(row))
         return hashlib.sha256(repr(value).encode()).hexdigest()
 
     def chat_target(self, identifier, token):
         row = self.agent_windows.record(identifier)
+        if row and row.get("embeddedId"):
+            if self.chat_token(row) != token:
+                raise ManagerError("chat_changed", status=409)
+            return row
         if (not row or row.get("closed") or not self.agent_windows.desktop or
                 not self.agent_windows.desktop.owns(row["hwnd"], identifier) or
                 self.chat_token(row) != token):
@@ -733,12 +761,26 @@ class Manager:
             if self.history.draft(identifier)[0] != text:
                 raise ManagerError("chat_conflict", status=409)
             started = time.time_ns() // 1_000_000
-            status = self.deliver_inline(row, text)
+            if row.get("embeddedId"):
+                with self.terminal_records_lock:
+                    self.chat_target(identifier, payload.get("token"))
+                    try:
+                        result = self.terminals.call({"operation":"chat","id":row["embeddedId"],
+                                                      "recordId":identifier,"text":text})
+                    except (EOFError, OSError) as exc:
+                        raise ManagerError("chat_uncertain", status=503) from exc
+                    if "error" in result:
+                        raise ManagerError(result["error"], status=409)
+                    status = result.get("status", "uncertain")
+                    self.recent_submissions[identifier] = time.monotonic()
+            else:
+                status = self.deliver_inline(row, text)
             try:
-                mid = self.history.record(row, text, status)
+                mid = self.history.record(row, text, status, embedded_at=started) if row.get("embeddedId") else self.history.record(row, text, status)
             except (OSError, sqlite3.Error) as exc:
                 raise ManagerError("chat_uncertain", status=503) from exc
-            self.agent_windows.submitted(identifier, row["hwnd"], mid, status, started)
+            if not row.get("embeddedId"):
+                self.agent_windows.submitted(identifier, row["hwnd"], mid, status, started)
             self.agent_windows.set_draft(identifier, bool(self.history.draft(identifier)[0]))
             self.refresh_message_counts()
             if self.agent_windows.history_observer:
@@ -784,14 +826,7 @@ class Manager:
             if operation == "pick-files":
                 initial = Path(row.get("cwd") or self.root)
                 return self.pick_windows_path("chat-files", "Add files" if payload.get("english") is True else "添加文件", initial)
-            from wt_composer import clipboard_file_paths, save_clipboard_screenshot
-            paths = clipboard_file_paths()
-            if not paths:
-                screenshot = save_clipboard_screenshot(self.root)
-                if not screenshot:
-                    raise ManagerError("chat_clipboard")
-                paths = [screenshot]
-            return {"paths": paths}
+            return self.clipboard_paths()
         if operation == "save-draft":
             text, caret = payload.get("text"), payload.get("caret")
             revision = payload.get("revision")
@@ -809,7 +844,7 @@ class Manager:
             text, caret = self.history.draft(identifier)
         return {"text": text, "caret": caret, "revision": self.history.revision(text),
                 "images": list(dict.fromkeys(ref[2] for ref in image_refs(text))),
-                "token": self.chat_token(row) if not row.get("closed") else ""}
+                "token": self.chat_token(row) if row.get("embeddedId") or not row.get("closed") else ""}
 
     def window_messages(self, payload):
         operation = payload.get("operation")
@@ -828,8 +863,11 @@ class Manager:
                         or type(since) is not int or not 0 <= since < 2**63
                         or type(before) is not int or not 0 <= before < 2**63):
                     raise ManagerError("invalid_request")
-                names = {row["id"]: row.get("alias", "") + "\n" + row.get("title", "")
-                         for row in self.agent_windows.snapshot} if query else None
+                names = None
+                if query:
+                    with self.agent_windows.condition:
+                        names = {key: row.get("alias", "") + "\n" + row.get("title", "")
+                                 for key, row in self.agent_windows.managed.items()}
                 agents = {}
                 if agent:
                     with self.agent_windows.condition:
@@ -838,12 +876,14 @@ class Manager:
                 if payload.get("sync") is True:
                     self.reply_sync.schedule()
                 result = self.history.search(window, query, mode, before, names=names, agents=agents,
-                                             agent=agent, since=since, summary=payload.get("summary") is True)
+                                             agent=agent, since=since, summary=payload.get("summary") is True,
+                                             inclusive=payload.get("inclusive") is True,
+                                             active_turns=self.reply_sync.pending_terminals)
                 hints = self.reply_sync.hints
                 for item in result["items"]:
                     if "reply" not in item and item["status"] != "failed":
                         hint = hints.get(item["id"])
-                        item["matchState"] = hint[1] if hint else "unlinked"
+                        item.setdefault("matchState", hint[1] if hint else "unlinked")
                 return result
             key = payload.get("id")
             if type(key) is not int or not 0 < key < 2**63:
@@ -868,6 +908,12 @@ class Manager:
             raise ManagerError("message_store_unavailable", status=503) from exc
 
     def manage_agent_script(self, payload):
+        if payload.get("operation") in ("restore-window", "forget-window", "save-window-arguments", "rename-window"):
+            with self.terminal_records_lock:
+                return self._manage_agent_script(payload)
+        return self._manage_agent_script(payload)
+
+    def _manage_agent_script(self, payload):
         operation = payload.get("operation")
         if operation == "delete":
             return self.delete_agent_script(payload)
@@ -943,6 +989,8 @@ class Manager:
                         raise ManagerError("agent_window_close_failed")
                     return {"requested": True}
                 if operation == "forget-window":
+                    if payload.get("closedOnly") and not self.agent_windows.archived(identifier):
+                        raise ManagerError("agent_window_not_archived", status=409)
                     if not self.agent_windows.forget(identifier):
                         raise ManagerError("agent_window_record_unavailable", status=409)
                     if self.window_composer and self.window_composer.poll() is None:
@@ -963,8 +1011,7 @@ class Manager:
                     value = value.strip() if words else ""
                     profile = record.get("profile")
                     if value:
-                        path = self.agent_script_path(agent_script_reference(record["file"]))
-                        launcher = self.read_agent_launcher(path)
+                        _, launcher = self.terminal_launcher(record["file"])
                         if not launcher or launcher[0] not in WINDOW_ARGUMENT_AGENTS:
                             raise ManagerError("agent_window_arguments_unsupported")
                         profile = list(launcher[:2])
@@ -974,6 +1021,11 @@ class Manager:
                 saved = self.agent_windows.archived(identifier)
                 if not saved:
                     raise ManagerError("agent_window_not_archived", status=409)
+                if "preview" in payload and payload["preview"] != self.terminal_preview(saved):
+                    raise ManagerError("terminal_record_changed", status=409)
+                if saved["file"].startswith(AGENT_SCRIPT_DIRECTORY + "/desk-"):
+                    path, launcher = self.terminal_launcher(saved["file"], saved)
+                    return {"managed":self.run_agent_launcher(path, launcher, saved)}
                 return self.open_agent_script({"operation": "run", "file": saved["file"]}, restore=saved)
             except OSError as exc:
                 raise ManagerError("agent_window_operation_failed", str(exc)) from exc
@@ -1238,13 +1290,552 @@ class Manager:
                 editor = self.validate_script_app("editor", self.agent_script_apps()["editor"])
                 subprocess.Popen([editor or self.agent_script_editor(), str(path)], cwd=directory)
             else:
-                managed = self.run_agent_launcher(path, launcher, restore) if restore else self.run_agent_launcher(path, launcher)
+                if restore:
+                    managed = self.run_agent_launcher(path, launcher, restore)
+                elif any(key in payload for key in ("alias","emoji","iconImage")):
+                    managed = self.run_agent_launcher(path, launcher, identity=self.terminal_identity(payload))
+                else:
+                    managed = self.run_agent_launcher(path, launcher)
                 return {"opened": str(path), "managed": managed}
         except OSError as exc:
             raise ManagerError("script_open_failed", str(exc)) from exc
         return {"opened": str(directory if operation == "folder" else path)}
 
-    def run_agent_launcher(self, path, launcher, restore=None):
+    def clipboard_paths(self):
+        from wt_composer import clipboard_file_paths, save_clipboard_screenshot
+        paths = clipboard_file_paths()
+        if not paths:
+            screenshot = save_clipboard_screenshot(self.root)
+            if not screenshot:
+                raise ManagerError("chat_clipboard")
+            paths = [screenshot]
+        return {"paths": paths}
+
+    @staticmethod
+    def restore_settings(restore, profile):
+        if not restore:
+            return {}
+        settings = {"cwd": restore.get("cwd", "")}
+        try:
+            arguments = parse_launch_arguments(restore.get("arguments", ""))
+        except ValueError as exc:
+            raise ManagerError("invalid_agent_window_arguments") from exc
+        if arguments:
+            if not profile or profile[0] not in WINDOW_ARGUMENT_AGENTS:
+                raise ManagerError("agent_window_arguments_unsupported")
+            if restore.get("profile") != profile:
+                raise ManagerError("agent_window_profile_changed")
+            settings.update(launchArgs=arguments, argumentCwd=restore.get("argumentCwd", ""))
+        return settings
+
+    @staticmethod
+    def terminal_preview(row):
+        return {key: row.get(key, "") for key in ("file", "cwd", "arguments")}
+
+    @staticmethod
+    def work_directory(raw, *, create=False, inspect=False):
+        if not isinstance(raw, str) or not re.match(r"^[A-Za-z]:[\\/]", raw) or (
+                re.search(r'[\x00-\x1f<>:"|?*]', raw[2:]) or len(raw) > 2048):
+            raise ManagerError("invalid_work_directory")
+        path = Path(raw)
+        if any(part == ".." or part.endswith((" ", ".")) or PureWindowsPath(part).is_reserved()
+               for part in path.parts[1:]):
+            raise ManagerError("invalid_work_directory")
+        try:
+            exists = path.is_dir()
+            if not exists:
+                if path.exists() or path.is_symlink() or not path.anchor or not Path(path.anchor).is_dir():
+                    raise ManagerError("invalid_work_directory")
+                parent = next((p for p in path.parents if p.exists()), None)
+                if not parent or not parent.is_dir():
+                    raise ManagerError("invalid_work_directory")
+                if create:
+                    path.mkdir(parents=True, exist_ok=True)
+                elif not inspect:
+                    raise ManagerError("folder_missing", path)
+            elif create:
+                raise ManagerError("terminal_record_changed", status=409)
+        except (ValueError, OSError) as exc:
+            raise ManagerError("invalid_work_directory", str(path)) from exc
+        return {"path": str(path), "exists": exists}
+
+    def migrate_terminal_records(self):
+        """Promote verified launcher records without executing or changing the BAT files."""
+        tracker = self.agent_windows
+        with self.terminal_records_lock, LOCK, tracker.condition:
+            candidates = [r for r in tracker.managed.values() if r["file"].lower().endswith(".bat")]
+            if not candidates:
+                return 0
+            model = self.model()
+            targets = self.agent_targets(model)
+            catalog = self.agent_catalog(model)
+            stored = self.read_agent_catalog()
+            scripts = {os.path.normcase(path): data for path, data in catalog["scripts"].items()}
+            updated = tracker.managed.copy()
+            changes = 0
+            for row in candidates:
+                try:
+                    path = self.agent_script_path(agent_script_reference(row["file"]))
+                    info = scripts.get(os.path.normcase(row["file"]))
+                    if not info or path.parent != self.agent_script_dir:
+                        continue
+                    entry = self.choose(model["entries"], info["entryId"])
+                    node = self.choose(model["nodes"], entry["nodeId"])
+                    env = stored["environments"].get(info["environmentId"])
+                    if not env or not entry.get("launchKey") or targets[entry["id"]] != info["target"]:
+                        continue
+                    profile = [env["agent"], env["home"]]
+                    if row.get("profile") and list(row["profile"][:2]) != profile:
+                        continue
+                    if env["home"] and not Path(env["home"]).is_dir():
+                        continue
+                    launcher = self.read_agent_launcher(path)
+                    if not launcher or list(launcher[:2]) != profile:
+                        continue
+                    actual = launcher[2].strip()
+                    template = self.agent_launcher(entry, node, *profile)[0].decode("ascii").replace("\r\n","\n").strip()
+                    # Older exports used an absolute working directory and chain path.
+                    prior = template.replace(' -d "%~dp0.." ', f' -d {self.root.parent} ').replace(
+                        r"%~dp0..\start-chain-new.bat", str(self.root / "start-chain-new.bat"))
+                    legacy_browser = profile[0] == "claude" and actual == self.legacy_browser(prior) and actual != prior
+                    if actual not in (template, prior) and not legacy_browser:
+                        continue  # User-written setup must continue to run from its source.
+                    reference = f'{AGENT_SCRIPT_DIRECTORY}/desk-{entry["launchKey"]}-{env["id"]}'
+                    record = dict(row, file=reference, profile=profile)
+                    if not row.get("cwd"):
+                        record["cwd"] = str(self.root if actual == template else self.root.parent)
+                    if legacy_browser:
+                        record["legacyBrowser"] = True
+                    updated[row["id"]] = record
+                    changes += 1
+                except (OSError, ValueError, TypeError, KeyError, ManagerError):
+                    continue
+            if changes:
+                snapshot = self.root / "data" / ("terminal-records-before-direct-" +
+                            datetime.now().strftime("%Y%m%d-%H%M%S-%f") + ".json")
+                snapshot.parent.mkdir(exist_ok=True)
+                atomic_write(snapshot, tracker.registry.read_bytes())
+                tracker.save_registry(updated.values())
+                tracker.managed = updated
+            return changes
+
+    @staticmethod
+    def legacy_browser(text):
+        return text.replace(r"BROWSER=%~dp0..\no-browser.exe",
+                            r"BROWSER=Z:\Program Files\Google\Chrome\Application\chrome.exe")
+
+    def direct_launcher(self, reference):
+        # A stable record key, never a script path supplied by the browser.
+        match = re.fullmatch(r"startWtByProxyBat/desk-([a-f0-9]{24})-([a-f0-9]{24})", reference)
+        if not match:
+            raise ManagerError("invalid_request")
+        model = self.model(include_launchers=False)
+        entry = next((item for item in model["entries"] if item.get("launchKey") == match[1]), None)
+        env = self.read_agent_catalog()["environments"].get(match[2])
+        if not env:
+            # The current Windows profile and old, unregistered profiles have no stored entry.
+            env = self.agent_catalog(model)["environments"].get(match[2])
+        if not entry or not env or env.get("agent") not in AGENTS:
+            raise ManagerError("term_launch_changed", status=409)
+        agent, home = env["agent"], env["home"]
+        if home and not Path(home).is_dir():
+            raise ManagerError("folder_missing", home)
+        if agent in PROFILE_PREFIXES and not home:
+            raise ManagerError("invalid_agent_home")
+        node = self.choose(model["nodes"], entry["nodeId"])
+        content, _ = self.agent_launcher(entry, node, agent, home, native=env.get("native", False))
+        if self.agent_script_dir.resolve() != self.agent_script_dir:
+            raise ManagerError("invalid_request")
+        self.agent_script_dir.mkdir(exist_ok=True)
+        return self.root / reference, (agent, home, content.decode("ascii"))
+
+    def terminal_launcher(self, reference, record=None):
+        if isinstance(reference, str) and reference.startswith(AGENT_SCRIPT_DIRECTORY + "/desk-"):
+            path, launcher = self.direct_launcher(reference)
+            if record and record.get("legacyBrowser") and launcher[0] == "claude":
+                launcher = (*launcher[:2], self.legacy_browser(launcher[2]))
+            return path, launcher
+        path = self.agent_script_path(agent_script_reference(reference))
+        launcher = self.read_agent_launcher(path)
+        if not launcher:
+            raise ManagerError("agent_window_restore_unsupported")
+        return path, launcher
+
+    @staticmethod
+    def terminal_identity(payload):
+        alias = payload.get("alias", "")
+        if not isinstance(alias, str) or len(alias) > 80 or not all(c.isprintable() for c in alias):
+            raise ManagerError("invalid_agent_window_alias")
+        fields = {"alias": alias.strip()}
+        if "emoji" in payload or "iconImage" in payload:
+            emoji, image = payload.get("emoji", ""), payload.get("iconImage", "")
+            if not valid_window_emoji(emoji):
+                raise ManagerError("invalid_agent_window_emoji")
+            if not valid_window_icon(image) or (emoji and image):
+                raise ManagerError("invalid_agent_window_icon")
+            fields.update(emoji=emoji, iconImage=image)
+        return fields
+
+    def direct_settings(self, payload):
+        with LOCK:
+            self.check_revision(payload.get("revision"))
+            key, env = payload.get("entryKey"), payload.get("environmentId")
+            if not isinstance(key, str) or not isinstance(env, str):
+                raise ManagerError("invalid_request")
+            path, launcher = self.direct_launcher(f"{AGENT_SCRIPT_DIRECTORY}/desk-{key}-{env}")
+            cwd = self.work_directory(payload.get("cwd"), create=payload.get("createDirectory") is True)
+            return path, launcher, cwd["path"]
+
+    @staticmethod
+    def open_terminal_path(raw):
+        """Treat terminal output as untrusted data. Never invoke a file's registered open verb."""
+        if (not isinstance(raw, str) or len(raw) > 2048 or not re.match(r"^[A-Za-z]:[\\/]", raw)
+                or re.search(r'[\x00-\x1f<>:"|?*]', raw[2:])):
+            raise ManagerError("terminal_link_invalid")
+        path = Path(raw)
+        if (any(part == ".." or part.endswith((" ", ".")) or PureWindowsPath(part).is_reserved()
+                for part in path.parts[1:]) or ctypes.windll.kernel32.GetDriveTypeW(path.anchor) not in (2, 3, 5, 6)):
+            raise ManagerError("terminal_link_invalid")
+        try:
+            # Reject junctions and symlinks before following them to a network location.
+            current = Path(path.anchor)
+            for part in path.parts[1:]:
+                current /= part
+                if current.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                    raise ManagerError("terminal_link_invalid")
+            folder = path.is_dir()
+            if not folder and not path.is_file():
+                raise ManagerError("terminal_link_missing", raw)
+        except OSError as exc:
+            raise ManagerError("terminal_link_missing", raw) from exc
+
+        windows = Path(os.environ["SystemRoot"])
+        extension = path.suffix.casefold()
+        # For unrecognized types, reveal the entry without running it.
+        command = [windows / "explorer.exe", "/select,", str(path)]
+        action = "reveal"
+        if folder:
+            command, action = [windows / "explorer.exe", str(path)], "folder"
+        elif extension in {".htm", ".html", ".png", ".jpg", ".jpeg", ".webp", ".gif", ".avif",
+                           ".bmp", ".pdf", ".mp4", ".webm"}:
+            for app in ("Google/Chrome/Application/chrome.exe", "Microsoft/Edge/Application/msedge.exe"):
+                browser = next((Path(os.environ[key]) / app for key in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA")
+                                if os.environ.get(key) and (Path(os.environ[key]) / app).is_file()), None)
+                if browser:
+                    command, action = [browser, path.as_uri()], "preview"
+                    break
+        elif extension in {".txt", ".md", ".log", ".json", ".toml", ".ini", ".yml", ".yaml",
+                           ".py", ".js", ".css", ".ts", ".tsx", ".jsx", ".go", ".rs", ".java", ".cs"}:
+            command, action = [windows / "System32/notepad.exe", str(path)], "text"
+        try:
+            subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW)
+        except OSError as exc:
+            raise ManagerError("terminal_link_failed", raw) from exc
+        return {"opened": action}
+
+    def onboarding_action(self, payload):
+        operation = payload.get("operation")
+        if operation == "discover":
+            return onboarding.discover(self, ManagerError)
+        if operation == "dismiss":
+            (self.root / onboarding.HANDOFF).unlink(missing_ok=True)
+            return {}
+        if operation == "register":
+            # Re-inspect the whole selection before making one atomic catalog update.
+            items = payload.get("profiles")
+            if not isinstance(items, list) or not 1 <= len(items) <= 64:
+                raise ManagerError("invalid_request")
+            with LOCK:
+                self.check_revision(payload.get("revision"))
+                stored = self.read_agent_catalog()
+                ids = []
+                for item in items:
+                    if not isinstance(item, dict):
+                        raise ManagerError("invalid_request")
+                    agent, home = self.detect_agent_environment(item.get("home"))
+                    if agent != item.get("agent") or str(home) != item.get("home"):
+                        raise ManagerError("environment_directory_changed")
+                    env = self.agent_environment(agent, str(home), datetime.now().isoformat(timespec="microseconds"))
+                    if any(e.get("home") and Path(e["home"]) == home for e in stored["environments"].values()):
+                        raise ManagerError("environment_exists")
+                    env["native"] = agent != "antigravity-acp"
+                    stored["environments"][env["id"]] = env
+                    ids.append(env["id"])
+                self.check_revision(payload.get("revision"))
+                atomic_write(self.root / AGENT_ENVIRONMENTS, encode_json(stored))
+                return {"ids": ids}
+        if operation in ("sessions", "activity"):
+            with LOCK:
+                self.check_revision(payload.get("revision"))
+                env = self.agent_catalog(self.model())["environments"].get(payload.get("environmentId"))
+                if not env or not self.agent_environment_directory(env).is_dir():
+                    raise ManagerError("term_launch_changed")
+            if operation == "sessions":
+                return {"sessions": onboarding.sessions(env["agent"], env["home"])}
+            return {"state": self.session_activity(env["agent"], payload.get("sid"))}
+        if operation in ("export-preview", "export"):
+            return self.export_terminal(payload)
+        raise ManagerError("invalid_request")
+
+    def session_activity(self, agent, sid):
+        if not onboarding.session_id(sid):
+            raise ManagerError("invalid_request")
+        with self.agent_windows.condition:
+            for row in self.agent_windows.managed.values():
+                if (row.get("embeddedId") or not row.get("closed")) and (
+                        sid in (row.get("embeddedSession"), row.get("replySession")) or
+                        sid in row.get("arguments", "")):
+                    return "active"
+        try:
+            return onboarding.activity(agent, sid, powershell)
+        except ManagerError:
+            return "unknown"
+
+    def guided_launch(self, payload, launcher):
+        agent, home = launcher[:2]
+        if agent not in WINDOW_ARGUMENT_AGENTS or not onboarding.installed(agent):
+            raise ManagerError("guide_cli_missing")
+        sid = payload.get("sid")
+        settings = {"startAgent": True}
+        if sid:
+            sid = onboarding.session_id(sid)
+            found = next((s for s in onboarding.sessions(agent, home) if s["sid"] == sid), None)
+            if not found or (found["cwd"] and Path(found["cwd"]) != Path(payload.get("cwd", ""))):
+                raise ManagerError("terminal_record_changed", status=409)
+            if self.session_activity(agent, sid) != "free":
+                raise ManagerError("guide_session_busy", status=409)
+            settings["launchArgs"] = ["resume" if agent == "codex" else "--resume", sid]
+        return settings
+
+    def export_terminal(self, payload):
+        identifier = payload.get("id")
+        if not isinstance(identifier, str) or not re.fullmatch("[a-f0-9]{32}", identifier):
+            raise ManagerError("invalid_request")
+        with self.terminal_records_lock, LOCK:
+            self.check_revision(payload.get("revision"))
+            record = self.agent_windows.record(identifier)
+            if not record:
+                raise ManagerError("agent_window_record_unavailable")
+            # Always regenerate from a known node and environment. Never copy arbitrary BAT commands.
+            ref = record["file"]
+            model = self.model(include_launchers=False)
+            if not ref.startswith(AGENT_SCRIPT_DIRECTORY + "/desk-"):
+                catalog = self.agent_catalog(model)
+                script = catalog["scripts"].get(ref)
+                old = next((e for e in model["entries"] if script and e.get("launchKey")
+                            and e["id"] == script["entryId"]), None)
+                if not old or script["target"] != self.agent_targets(model).get(old["id"]):
+                    raise ManagerError("agent_window_restore_unsupported")
+                ref = f"{AGENT_SCRIPT_DIRECTORY}/desk-{old['launchKey']}-{script['environmentId']}"
+            _, launcher = self.direct_launcher(ref)
+            agent, home, text = launcher
+            if record.get("profile") != [agent, home]:
+                raise ManagerError("agent_window_profile_changed")
+            key = ref.split("/")[-1].split("-")[1]
+            entry = next(e for e in model["entries"] if e.get("launchKey") == key)
+            node = self.choose(model["nodes"], entry["nodeId"])
+            options = self.restore_settings(record, [agent, home])
+            directory = options.get("argumentCwd") or self.agent_windows.displayed_directory(identifier) or options.get("cwd")
+            options["cwd"] = self.work_directory(directory)["path"]
+            options["startAgent"] = bool(record.get("startAgent"))
+            options.update(nodeTag=node["id"], nodeHost=node["host"], nodePort=node["port"])
+            encoded = base64.b64encode(json.dumps(options, ensure_ascii=False).encode()).decode("ascii")
+            lines = text.splitlines()
+            index = next(i for i, line in enumerate(lines) if line.startswith("wt.exe "))
+            lines[index] += " -DeskLaunchBase64 " + encoded
+            if len(lines[index]) > 7600:
+                raise ManagerError("export_too_long")
+            content = ("\r\n".join(lines) + "\r\n").encode("ascii")
+            name = record.get("alias") or Path(options["cwd"]).name or agent
+            stem = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", f"PTY-{name[:42]}-{AGENTS[agent][0]}-{node['host'][:48]}")
+            target = self.agent_script_dir / (stem + ".bat")
+            suffix = 1
+            while target.exists():
+                suffix += 1
+                target = self.agent_script_dir / f"{stem}-{suffix}.bat"
+            digest = hashlib.sha256(content + str(target).encode()).hexdigest()
+            result = {"preview": digest, "path": str(target), "agent": agent, "host": node["host"],
+                      "home": home or str(Path.home() / ".gemini/antigravity-cli"), "cwd": options["cwd"],
+                      "arguments": record.get("arguments", ""), "startAgent": options["startAgent"]}
+            if payload["operation"] == "export":
+                if payload.get("preview") != digest:
+                    raise ManagerError("terminal_record_changed", status=409)
+                try:
+                    with target.open("xb") as stream:
+                        stream.write(content)
+                except OSError as exc:
+                    raise ManagerError("export_failed", exc) from exc
+            return result
+
+    def terminal_action(self, payload):
+        if payload.get("operation") == "input" and isinstance(payload.get("data"), str) and any(
+                k in payload["data"] for k in ("\r", "\n", "[13;28;13;1;")):
+            with self.terminal_records_lock, self.agent_windows.condition:
+                for key, row in self.agent_windows.managed.items():
+                    if row.get("embeddedId") and row["embeddedId"] == payload.get("id"):
+                        self.recent_submissions[key] = time.monotonic()
+        if payload.get("operation") in ("start", "start-wt", "close", "rename"):
+            with self.terminal_records_lock:
+                return self._terminal_action(payload)
+        return self._terminal_action(payload)
+
+    def _terminal_action(self, payload):
+        if not CONPTY_AVAILABLE:
+            raise ManagerError("terminal_unavailable")
+        operation = payload.get("operation")
+        message = {"operation": operation}
+        identifier = payload.get("id")
+        if operation == "pick-cwd":
+            initial = Path(payload.get("cwd") or self.root.parent) if isinstance(payload.get("cwd"), str) else self.root.parent
+            if not re.match(r"^[A-Za-z]:[\\/]", str(initial)) or "\x00" in str(initial):
+                initial = self.root.parent
+            return self.pick_windows_path("cwd", "Choose working directory" if payload.get("english") else "选择工作目录", initial)
+        if operation == "check-cwd":
+            return self.work_directory(payload.get("cwd"), inspect=True)
+        if operation == "start-wt":
+            identity = self.terminal_identity(payload)
+            path, launcher, cwd = self.direct_settings(payload)
+            try:
+                return {"managed":self.run_agent_launcher(path, launcher, cwd=cwd, identity=identity)}
+            except OSError as exc:
+                raise ManagerError("script_open_failed", str(exc)) from exc
+        if operation not in ("start", "poll") and not (
+                isinstance(identifier, str) and re.fullmatch("[a-f0-9]{32}", identifier)):
+            raise ManagerError("invalid_request")
+        try:
+            if operation == "recent":
+                return self.terminal_history.recent(identifier, dimensions(payload))
+            if operation == "checkpoint":
+                # A tab opened before this update can still poll in the
+                # background. Do not let it replace a mouse-aware snapshot.
+                if payload.get("screenFormat") != 2:
+                    return {"saved": False}
+                return self.terminal_history.save(identifier, payload, dimensions(payload))
+            if operation == "older":
+                return self.terminal_history.older(identifier, payload.get("before"))
+            if operation == "previous-prompt":
+                return terminal_navigation(self.agent_windows, identifier, payload)
+            if operation == "open-link":
+                sessions = self.terminals.call({"operation": "poll", "wait": False})["sessions"]
+                if not any(row["id"] == identifier for row in sessions):
+                    raise ManagerError("terminal_missing")
+                return self.open_terminal_path(payload.get("path"))
+            if operation in ("start", "resize"):
+                cols, rows = dimensions(payload)
+                message.update(cols=cols, rows=rows)
+            if operation == "start":
+                restore = None
+                replace = payload.get("replace")
+                if replace is not None and not identifier:
+                    raise ManagerError("invalid_request")
+                if identifier is not None:
+                    if not isinstance(identifier, str) or not re.fullmatch("[a-f0-9]{32}", identifier):
+                        raise ManagerError("invalid_request")
+                    if replace is not None:
+                        restore = self.agent_windows.record(identifier)
+                        if (not restore or not replace or restore.get("embeddedId") != replace or
+                                not any(s["id"] == replace and s["closed"] and s["exit"]
+                                        for s in self.terminals.call({"operation":"poll"})["sessions"])):
+                            raise ManagerError("agent_window_record_unavailable", status=409)
+                    else:
+                        restore = self.agent_windows.archived(identifier)
+                    if not restore:
+                        raise ManagerError("agent_window_record_unavailable", status=409)
+                    preview = self.terminal_preview(restore)
+                    if payload.get("preview") != preview:
+                        raise ManagerError("terminal_record_changed", status=409)
+                cwd = ""
+                guided = {}
+                if restore:
+                    message["alias"] = restore.get("alias", "")
+                else:
+                    message.update(self.terminal_identity(payload))
+                if not restore and "entryKey" in payload:
+                    if payload.get("startAgent") is True:
+                        self.check_revision(payload.get("revision"))
+                        _, candidate = self.direct_launcher(f"{AGENT_SCRIPT_DIRECTORY}/desk-{payload['entryKey']}-{payload.get('environmentId')}")
+                        guided = self.guided_launch(payload, candidate)
+                    path, launcher, cwd = self.direct_settings(payload)
+                elif restore:
+                    path, launcher = self.terminal_launcher(restore["file"], restore)
+                else:
+                    path, launcher = self.terminal_launcher(agent_script_reference(payload.get("file")).as_posix())
+                try:
+                    script = embedded_script(launcher[2])
+                except ValueError as exc:
+                    raise ManagerError("agent_window_restore_unsupported") from exc
+                message.update(recordId=identifier or uuid.uuid4().hex,
+                               file=path.relative_to(self.root).as_posix(), agent=launcher[0], script=script,
+                               restore={"cwd":cwd, **guided} if cwd else self.restore_settings(restore, list(launcher[:2])))
+                if restore:
+                    image = restore.get("iconImage", "")
+                    emoji = restore.get("emoji", "")
+                    message["iconImage"] = image if valid_window_icon(image) else ""
+                    message["emoji"] = emoji if valid_window_emoji(emoji) else ""
+            elif operation == "poll":
+                attached = self.agent_windows.attached_terminals()
+                cursors = payload.get("cursors", {})
+                if not isinstance(cursors, dict) or len(cursors) > 4:
+                    raise ManagerError("invalid_request")
+                message.update(cursors=cursors, version=payload.get("version"), wait=payload.get("wait") is True,
+                               knownIcons=payload.get("knownIcons", []))
+            else:
+                message["id"] = identifier
+                if operation == "input":
+                    data = payload.get("data")
+                    if not isinstance(data, str) or not 0 < len(data) <= 65536:
+                        raise ManagerError("invalid_request")
+                    message["data"] = data
+                elif operation == "rename":
+                    if "alias" not in payload:
+                        raise ManagerError("invalid_agent_window_alias")
+                    message.update(self.terminal_identity(payload))
+                elif operation == "seen":
+                    message["at"] = payload.get("at")
+                elif operation == "paste-files":
+                    sessions = self.terminals.call({"operation": "poll"})["sessions"]
+                    if not any(row["id"] == identifier and not row["closed"] for row in sessions):
+                        raise ManagerError("terminal_missing")
+                    return self.clipboard_paths()
+                elif operation not in ("close", "resize"):
+                    raise ManagerError("invalid_request")
+            result = self.terminals.call(message)
+            if "error" in result:
+                raise ManagerError(result["error"], status=409)
+            if operation == "start" and result.get("recordId"):
+                if guided:
+                    result["startAgent"] = True
+                    result["arguments"] = " ".join(guided.get("launchArgs", []))
+                try:
+                    self.agent_windows.attach_terminal(result, message["recordId"], list(launcher[:2]))
+                except (OSError, ValueError):
+                    self.terminals.call({"operation":"close", "id":result["id"]})
+                    raise
+                if replace:
+                    self.terminals.call({"operation":"close", "id":replace})
+                    self.terminal_history.forget(replace)
+            elif operation == "poll":
+                self.terminal_history.observe(result, attached)
+                if time.monotonic() >= self.legacy_directory_check:
+                    self.legacy_directory_check = time.monotonic() + 1
+                    for session in result["sessions"]:
+                        if "cwd" not in session and not session["closed"]:
+                            session.update(self.agent_windows.shell_state(session["id"]))
+                self.agent_windows.sync_terminals(result["sessions"], reconcile=attached)
+            elif operation in ("close", "rename"):
+                if operation == "close":
+                    self.terminal_history.forget(identifier)
+                self.agent_windows.sync_terminals([result], closing=identifier if operation == "close" else None)
+                if operation == "rename" and result.get("recordId"):
+                    self.agent_windows.rename(result["recordId"], message["alias"], message.get("emoji"), message.get("iconImage"))
+            return result
+        except (ValueError, TypeError) as exc:
+            raise ManagerError("invalid_request") from exc
+        except (OSError, EOFError) as exc:
+            raise ManagerError("terminal_failed", status=503) from exc
+
+    def run_agent_launcher(self, path, launcher, restore=None, *, cwd="", identity=None):
         terminal = self.validate_script_app("terminal", self.agent_script_apps()["terminal"])
         environment = os.environ.copy()
         if terminal:
@@ -1254,21 +1845,9 @@ class Manager:
         identifier = restore["id"] if restore else state_token
         content = managed_launcher(launcher[2], identifier) if launcher and self.agent_windows.desktop else None
         profile = list(launcher[:2]) if launcher else None
-        launch_settings = {}
-        if restore:
-            if not content:
-                raise ManagerError("agent_window_restore_unsupported")
-            try:
-                arguments = parse_launch_arguments(restore.get("arguments", ""))
-            except ValueError as exc:
-                raise ManagerError("invalid_agent_window_arguments") from exc
-            if arguments:
-                if not profile or profile[0] not in WINDOW_ARGUMENT_AGENTS:
-                    raise ManagerError("agent_window_arguments_unsupported")
-                if restore.get("profile") != profile:
-                    raise ManagerError("agent_window_profile_changed")
-                launch_settings.update(launchArgs=arguments, argumentCwd=restore.get("argumentCwd", ""))
-            launch_settings["cwd"] = restore.get("cwd", "")
+        if (restore or cwd) and not content:
+            raise ManagerError("agent_window_restore_unsupported")
+        launch_settings = {"cwd":cwd} if cwd else self.restore_settings(restore, profile)
         wrapper = None
         checkpoint = None
         registered = False
@@ -1277,15 +1856,20 @@ class Manager:
                 # A sibling BAT keeps existing %~dp0 references and user shell setup intact.
                 wrapper = path.with_name(f".proxy-manager-launch-{state_token}.bat")
                 wrapper.write_bytes(content.replace("\n", "\r\n").encode("utf-8"))
+                options = {}
+                if cwd:
+                    options["cwd"] = cwd
+                if identity and any(identity.values()):
+                    options["identity"] = identity
                 registered = self.agent_windows.launch(path.relative_to(self.root).as_posix(), identifier, profile,
-                                                       restoring=bool(restore), state_token=state_token)
+                                                       restoring=bool(restore), state_token=state_token, **options)
                 if not registered:
                     wrapper.unlink(missing_ok=True)
                     raise ManagerError("agent_window_not_archived", status=409)
                 checkpoint = self.agent_windows.state_path(state_token)
                 checkpoint.write_bytes(b"{}")
                 environment["PROXY_DESK_AGENT_WINDOW"] = identifier
-                environment["PROXY_DESK_AGENT_WINDOW_LABEL"] = path.stem
+                environment["PROXY_DESK_AGENT_WINDOW_LABEL"] = (AGENTS[launcher[0]][0] if path.name.startswith("desk-") else path.stem)
                 environment["PROXY_DESK_AGENT_WINDOW_STATE"] = str(checkpoint)
                 environment["PROXY_DESK_REPLY_PYTHON"] = str(Path(sys.executable).with_name("python.exe"))
                 environment["PROXY_DESK_AGENT_WINDOW_RESTORE"] = json.dumps(launch_settings, ensure_ascii=False)
@@ -1316,7 +1900,7 @@ class Manager:
     def agent_script_editor():
         return str(Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "notepad.exe")
 
-    def agent_launcher(self, entry, node, agent, home):
+    def agent_launcher(self, entry, node, agent, home, *, native=False):
         expected = node["expectedIp"]
         exit_check = f"-ExpectedExitIp {expected}" if expected else "-DynamicExit"
         # Do not load shell profiles that might re-inject credentials or aliases.
@@ -1330,8 +1914,8 @@ class Manager:
             encoded = base64.b64encode(home.encode("utf-8")).decode("ascii")
             arguments += f" -AgentHomeBase64 {encoded}"
             if agent != "antigravity-acp":
-                arguments += " -IsolateAgentLogin"
-        if agent in ("claude", "gemini"):
+                arguments += " -NativeAgentLogin" if native else " -IsolateAgentLogin"
+        if not native and agent in ("claude", "gemini"):
             browser = (r"%~dp0..\no-browser.exe"
                        if agent == "claude" else "www-browser")
             environment = f'setlocal\r\nset "BROWSER={browser}"\r\n'
@@ -1507,13 +2091,18 @@ print(json.dumps(selected))
         acp_auth = acp_settings.get("auth")
         recognized = {
             "claude": settings.get("forceLoginMethod") in ("claudeai", "console") or
+                      (home / ".claude.json").is_file() or
+                      ((home / ".credentials.json").is_file() and bool(settings)) or
+                      ((home / "projects").is_dir() and any((home / "projects").glob("*/*.jsonl"))) or
                       ((leaf == ".claude" or leaf.startswith((".claude-", ".claude_"))) and
                        (bool(settings.keys() & {"permissions", "hooks", "model", "env", "enabledPlugins"}) or
-                        (home / ".credentials.json").is_file() or (home / ".claude.json").is_file())),
+                        (home / ".credentials.json").is_file())),
             "codex": bool(codex.keys() & {"cli_auth_credentials_store", "forced_login_method", "model_provider",
                                         "model_providers", "sandbox_mode", "approval_policy"})
                      or ((leaf == ".codex" or leaf.startswith((".codex-", ".codex_"))) and
-                         ("model" in codex or (home / "auth.json").is_file())),
+                         ("model" in codex or (home / "auth.json").is_file()))
+                     or ((home / "sessions").is_dir() and any(home.glob("state_*.sqlite")))
+                     or (bool(codex) and (home / "auth.json").is_file()),
             "gemini": bool(gemini_settings.keys() & {"security", "general", "ui", "advanced", "model", "tools", "mcpServers"}) or
                       (gemini / "oauth_creds.json").is_file(),
             "antigravity-acp": (isinstance(acp_auth, dict) and acp_auth.get("type") == "oauth-personal") or
@@ -1741,10 +2330,38 @@ print(json.dumps(selected))
                 if not environment:
                     raise ManagerError("not_found")
                 return self.generate_environment_scripts(model, catalog, environment, payload)
+            if operation == "relocate":
+                if not environment or not environment["home"] or Path(environment["home"]).exists():
+                    raise ManagerError("environment_directory_changed")
+                agent, profile = self.detect_agent_environment(payload.get("path"))
+                if agent != environment["agent"] or str(profile) != payload.get("expectedHome"):
+                    raise ManagerError("environment_directory_changed")
+                if any(e["home"] and Path(e["home"]) == profile for e in catalog["environments"].values()):
+                    raise ManagerError("environment_exists")
+                tracker = self.agent_windows
+                with tracker.condition:
+                    related = [r for r in tracker.managed.values() if r["file"].endswith("-"+identifier)]
+                    if any(not r.get("closed") or r.get("embeddedId") for r in related):
+                        raise ManagerError("close_terminals")
+                    previous = workbench_data.snapshot(self, atomic_write)
+                    environments[identifier] = dict(environment,home=str(profile))
+                    changes = {r["id"]: dict(r,profile=[agent,str(profile)],arguments="",argumentCwd="") for r in related}
+                    self.check_revision(payload.get("revision"))
+                    atomic_write(self.root / AGENT_ENVIRONMENTS, encode_json(stored))
+                    try:
+                        if changes:
+                            next_rows = {**tracker.managed,**changes}
+                            tracker.save_registry(next_rows.values())
+                            tracker.managed = next_rows
+                            tracker.wake()
+                    except Exception:
+                        atomic_write(self.root / AGENT_ENVIRONMENTS,encode_json(workbench_data.read(self.root,previous)[1][AGENT_ENVIRONMENTS]))
+                        raise
+                return {"backup":previous}
             if operation == "inspect":
                 agent, profile = self.inspect_existing_environment(payload)
                 detected = self.agent_environment(agent, str(profile), "")
-                if detected["id"] in environments:
+                if detected["id"] in environments or any(e["home"] and Path(e["home"])==profile for e in environments.values()):
                     raise ManagerError("environment_exists")
                 return {"agent": agent, "home": str(profile), "name": detected["name"]}
             if operation == "preview-create":
@@ -1767,7 +2384,9 @@ print(json.dumps(selected))
                     if str(profile) != payload.get("expectedHome") or agent != payload.get("expectedAgent"):
                         raise ManagerError("environment_directory_changed")
                 environment = self.agent_environment(agent, str(profile), datetime.now().isoformat(timespec="microseconds"))
-                if environment["id"] in environments:
+                if operation == "register" and agent != "antigravity-acp":
+                    environment["native"] = True
+                if environment["id"] in environments or any(e["home"] and Path(e["home"])==profile for e in environments.values()):
                     raise ManagerError("environment_exists")
                 environments[environment["id"]] = environment
                 if operation == "create":
@@ -2641,11 +3260,87 @@ print(json.dumps(selected))
             self.check_revision(payload.get("revision"))
             return {"backup": self.commit(changes, "restore"), "revision": self.revision()}
 
+    def data_action(self, payload):
+        operation = payload.get("operation")
+        if operation == "index":
+            # Read bounded batches of immutable snapshots without holding the live edit lock.
+            keys = payload.get("ids")
+            if not isinstance(keys, list) or len(keys) > 30 or not all(isinstance(k, str) for k in keys):
+                raise ManagerError("invalid_request")
+            index = {}
+            for key in keys:
+                try:
+                    directory, manifest = self.backup_manifest(key)
+                    config = json.loads((directory / CONFIG).read_text("utf-8-sig"))
+                    model = self.model(config, include_launchers=False)
+                    terms = [f'{node["host"]}:{node["port"]}' for node in model["nodes"]]
+                    for entry in model["entries"]:
+                        terms.extend(str(entry[k]) for k in ("socksPort", "httpPort") if entry.get(k))
+                    if manifest["files"].get(NODE_NOTES):
+                        notes = json.loads((directory / NODE_NOTES).read_text("utf-8-sig"))
+                        terms.extend(str(notes.get(node["id"], "")) for node in model["nodes"])
+                    index[key] = " ".join(terms)
+                except (ManagerError, OSError, ValueError, TypeError, KeyError, AttributeError):
+                    index[key] = ""
+            return {"index": index}
+        with self.terminal_records_lock, LOCK:
+            if operation == "snapshot":
+                with self.agent_windows.condition:
+                    return {"backup": workbench_data.snapshot(self, atomic_write)}
+            key = payload.get("backup")
+            if operation == "preview":
+                if str(key).startswith("desk-"):
+                    try:
+                        _, _, summary = workbench_data.read(self.root, key)
+                    except (OSError, ValueError, TypeError, KeyError) as exc:
+                        raise ManagerError("invalid_backup") from exc
+                    return dict(summary, currentRecords=len(self.agent_windows.managed),
+                                currentProfiles=len(self.read_agent_catalog()["environments"]))
+                directory, manifest = self.backup_manifest(key)
+                old = self.load()
+                new = json.loads((directory/CONFIG).read_text("utf-8-sig"))
+                def describe(config, notes):
+                    model = self.model(config, include_launchers=False)
+                    return {n["id"]:(n["host"], n["port"], n.get("username"), n.get("password"),
+                            notes.get(n["id"]), [(e["localHost"],e["socksPort"],e["httpPort"])
+                            for e in model["entries"] if e["nodeId"]==n["id"]]) for n in model["nodes"]}
+                before = describe(old, self.node_notes())
+                notes = json.loads((directory/NODE_NOTES).read_text("utf8")) if manifest["files"].get(NODE_NOTES) else {}
+                after = describe(new, notes)
+                def label(row):
+                    ports = [str(port) for _,s,h in row[-1] for port in (s,h) if port]
+                    return row[0] + (" · " + "/".join(ports) if ports else "")
+                return {"added":[label(after[k]) for k in after.keys()-before.keys()],
+                        "removed":[label(before[k]) for k in before.keys()-after.keys()],
+                        "changed":[label(before[k])+" → "+label(after[k]) for k in before.keys() & after.keys()
+                                   if before[k]!=after[k]],"core":CORE_PATH_FILE in manifest["files"] and
+                        ((directory/CORE_PATH_FILE).read_bytes() if manifest["files"][CORE_PATH_FILE] else None) !=
+                        ((self.root/CORE_PATH_FILE).read_bytes() if (self.root/CORE_PATH_FILE).is_file() else None),
+                        "upstream":self.upstream_server(old)!=self.upstream_server(new)}
+            if operation != "restore":
+                raise ManagerError("invalid_request")
+            self.check_revision(payload.get("revision"))
+            self.require_idle()
+            with self.agent_windows.condition:
+                if any(not r.get("closed") or r.get("embeddedId") for r in self.agent_windows.managed.values()):
+                    raise ManagerError("close_terminals")
+                try:
+                    source = workbench_data.read(self.root, key)
+                except (OSError, ValueError, KeyError, TypeError) as exc:
+                    raise ManagerError("invalid_backup") from exc
+                if source[2]["hashes"] != payload.get("hashes"):
+                    raise ManagerError("invalid_backup")
+                previous = workbench_data.snapshot(self, atomic_write)
+                try:
+                    workbench_data.install(self,source,atomic_write)
+                except Exception:
+                    workbench_data.install(self,workbench_data.read(self.root, previous),atomic_write)
+                    raise
+                return {"backup":previous}
+
     def backup_list(self):
-        if not self.backups.exists():
-            return []
-        results = []
-        for directory in self.backups.iterdir():
+        results = [(r["created"],0,r["id"],r) for r in workbench_data.listing(self.root)]
+        for directory in self.backups.glob("*"):
             try:
                 _, manifest = self.backup_manifest(directory.name)
                 created = manifest["created"]
@@ -2656,7 +3351,7 @@ print(json.dumps(selected))
             except (ManagerError, KeyError, OSError):
                 continue
         results.sort(key=lambda item: item[:3], reverse=True)
-        return [record for _, _, _, record in results[:30]]
+        return [record for _, _, _, record in results]
 
     def node_display(self):
         path = self.root / NODE_DISPLAY
@@ -2788,6 +3483,8 @@ print(json.dumps(selected))
             record_host = "127.0.0.1" if host.casefold() == "localhost" else normalized_ip(host) or host
             history = self.upstream_test_records().get(host_port(record_host, port)) if host else None
             result.update(revision=self.revision(), status=status, backups=self.backup_list(),
+                          onboarding=True, coreAvailable=self.core.is_file(),
+                          handoff=onboarding.has_handoff(self.root),
                           configPath=str(self.root / CONFIG), corePath=str(self.core), agentScriptGeneration=True,
                           needsSetup=not result["nodes"] and (self.fresh_config or not self.core.is_file()),
                           upstreamSettings={"host": host, "port": port},
@@ -2795,9 +3492,12 @@ print(json.dumps(selected))
                           agentLoginIsolation=True, agentProfilePathInput=True, profileBase=str(self.profile_base),
                           agentTypes=list(AGENTS), agentEnvironments=self.agent_environments_view(result), agentEnvironmentNotes=True,
                           suggestedAgentHomes=suggested, agentDirectoryPicker=True, agentLaunchersOnly=True,
-                          agentScriptActions=True, agentScriptDelete=True, agentWindows=bool(self.agent_windows.desktop),
+                          agentScriptActions=False, agentScriptDelete=False, agentWindows=bool(self.agent_windows.desktop),
                           agentWindowAliases=True, agentWindowRecovery=True, agentWindowArguments=True,
                           agentWindowDirectoryLinks=True,
+                          taskProtection=True, terminalLinks=True, embeddedTerminals=CONPTY_AVAILABLE, terminalHostActive=self.terminals.active(),
+                          terminalDirectory=str(self.root.parent),
+                          windowsBuild=sys.getwindowsversion().build,
                           windowMessages=True, windowReplies=True, windowChat=True,
                           nodeWorkspace=True, nodeDetails=True,
                           configRevision=self.config_fingerprint(), nodeDisplay=True)
@@ -2816,14 +3516,27 @@ print(json.dumps(selected))
                                  f"model={(assembled-acquired)*1000:.0f}ms apps={(end-assembled)*1000:.0f}ms")
         return result
 
+    def active_tasks(self):
+        pending = set(self.reply_sync.pending_terminals)
+        recent = self.recent_submissions.copy()
+        pending.update(key for key, stamp in recent.items() if time.monotonic() - stamp < 5)
+        return blockers(self.agent_windows, self.terminals, pending)
+
+    def require_idle(self):
+        waiting = self.active_tasks()
+        if waiting:
+            raise ManagerError("tasks_running", ", ".join(r["label"] for r in waiting), status=409)
+
     def apply(self, payload):
-        with LOCK:
+        with self.terminal_records_lock, LOCK:
+            self.require_idle()
             self.check_revision(payload.get("revision"))
             self.validate(self.load())
             before = self.runtime()
             if before["error"]:
                 raise ManagerError("process_failed", before["error"])
             # Keep an exact pre-restart snapshot for a user-triggered rollback.
+            self.require_idle()
             snapshot = self.commit({}, "before-apply")
             self.network_generation += 1
             stop = self.root / "stop-chain-new.bat"
@@ -2926,6 +3639,7 @@ class LocalServer(ThreadingHTTPServer):
     workers = 4
 
     def serve_forever(self, poll_interval=.5):
+        self.started_at = datetime.now().astimezone().isoformat(timespec="seconds")
         # Keep a few workers warm so a health check needn't start a new Windows
         # thread. A long-lived event stream must never queue other requests.
         self.available = threading.BoundedSemaphore(self.workers)
@@ -2984,12 +3698,17 @@ class Handler(BaseHTTPRequestHandler):
 
     def send(self, status, data, content_type="application/json; charset=utf-8", cache="no-store"):
         body = encode_json(data) if isinstance(data, (dict, list)) else data
+        styles = "'self'"
+        if content_type.startswith("text/html") and b'nonce="terminal-style"' in body:
+            nonce = secrets.token_urlsafe(24)
+            body = body.replace(b'nonce="terminal-style"', f'nonce="{nonce}"'.encode())
+            styles += f" 'nonce-{nonce}'"
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", cache)
         self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; object-src 'none'; frame-ancestors 'none'; base-uri 'none'")
+        self.send_header("Content-Security-Policy", f"default-src 'self'; script-src 'self'; style-src {styles}; img-src 'self' data:; object-src 'none'; frame-ancestors 'none'; base-uri 'none'")
         try:
             self.end_headers()
             self.wfile.write(body)
@@ -3021,12 +3740,13 @@ class Handler(BaseHTTPRequestHandler):
                 display = self.server.manager.node_display()
                 since = parse_qs(url.query).get("since", [""])[0]
                 return self.send(200, {} if since == str(display["version"]) else {"display": display})
-            if path == "/static/fonts/noto-emoji-18.ttf":
-                return self.send(200, (ROOT / "static/fonts/noto-emoji-18.ttf").read_bytes(),
+            if path in ("/static/fonts/noto-emoji-18.ttf", "/static/fonts/CascadiaMono.ttf",
+                        "/static/fonts/CascadiaMonoItalic.ttf"):
+                return self.send(200, (ROOT / path[1:]).read_bytes(),
                                  "font/ttf", "public, max-age=86400")
             if path == "/api/session":
                 return self.send(200, {"token": self.server.token, "managed": self.server.managed,
-                                       "version": PRODUCT_VERSION})
+                                       "version": PRODUCT_VERSION, "startedAt": self.server.started_at})
             if path == "/api/agent-windows":
                 supplied = parse_qs(url.query).get("token", [""])[0]
                 if not secrets.compare_digest(supplied.encode("utf-8"), self.server.token.encode("ascii")):
@@ -3043,21 +3763,30 @@ class Handler(BaseHTTPRequestHandler):
                         resources[key.strip()] = value.strip()
                 return self.send(200, resources)
             files = {"/": ("proxy-manager.html", "text/html; charset=utf-8"),
+                     "/static/js/terminals.js": ("static/js/terminals.js", "text/javascript; charset=utf-8"),
+                     "/static/css/terminals.css": ("static/css/terminals.css", "text/css; charset=utf-8"),
                      "/static/js/proxy-manager.js": ("static/js/proxy-manager.js", "text/javascript; charset=utf-8"),
                      "/static/js/taskbar-clock.js": ("static/js/taskbar-clock.js", "text/javascript; charset=utf-8"),
                      "/static/js/wt-chat.js": ("static/js/wt-chat.js", "text/javascript; charset=utf-8"),
+                     "/static/js/onboarding.js": ("static/js/onboarding.js", "text/javascript; charset=utf-8"),
+                     "/static/css/onboarding.css": ("static/css/onboarding.css", "text/css; charset=utf-8"),
                      "/static/js/wt-messages.js": ("static/js/wt-messages.js", "text/javascript; charset=utf-8"),
                      "/static/css/wt-messages.css": ("static/css/wt-messages.css", "text/css; charset=utf-8"),
                      "/static/css/proxy-manager.css": ("static/css/proxy-manager.css", "text/css; charset=utf-8"),
                      "/help": ("help/zh.html", "text/html; charset=utf-8"),
                      "/help/en": ("help/en.html", "text/html; charset=utf-8"),
                      "/static/css/help.css": ("static/css/help.css", "text/css; charset=utf-8")}
+            for asset in ("xterm.js", "addon-fit.js", "addon-search.js", "addon-unicode11.js",
+                          "addon-webgl.js", "addon-web-links.js", "addon-serialize.js", "xterm.css"):
+                mime = "text/css" if asset.endswith(".css") else "text/javascript"
+                name = "static/vendor/xterm/" + asset
+                files["/" + name] = (name, mime + "; charset=utf-8")
             files["/static/img/ai-environment-manager.ico"] = ("static/img/ai-environment-manager.ico", "image/x-icon")
             files["/static/emoji-catalog.json"] = ("static/emoji-catalog.json", "application/json; charset=utf-8")
             for image in ("claude-code", "codex", "gemini", "antigravity", "region-flags", "ai-environment-manager"):
                 name = f"static/img/{image}.png"
                 files[f"/{name}"] = (name, "image/png")
-            for image in ("overview", "add-node", "entries", "apply", "connection-test", "agent", "agent-registration", "restore"):
+            for image in ("first-use", "overview", "add-node", "entries", "apply", "connection-test", "agent", "agent-registration", "restore"):
                 name = f"help/screenshots/{image}.png"
                 files[f"/{name}"] = (name, "image/png")
             if path not in files:
@@ -3124,17 +3853,24 @@ class Handler(BaseHTTPRequestHandler):
             action = urlsplit(self.path).path.removeprefix("/api/")
             manager = self.server.manager
             if action == "stop-workbench" and self.server.managed:
-                with LOCK:
+                with manager.terminal_records_lock, LOCK:
+                    manager.require_idle()
                     self.server.stop_requested = True
                     self.send(200, {"stopped": True})
                     self.server.shutdown()
                 return
-            if action == "parse":
+            if action == "task-status":
+                result = {"waiting": manager.active_tasks()}
+            elif action == "parse":
                 result = parse_node_line(payload.get("line", ""))
             elif action == "open-folder":
                 result = manager.open_folder(payload)
-            elif action == "agent-script":
+            elif action == "agent-script" and payload.get("operation") not in ("delete", "run", "edit"):
                 result = manager.manage_agent_script(payload)
+            elif action == "onboarding":
+                result = self.server.manager.onboarding_action(payload)
+            elif action == "terminal":
+                result = manager.terminal_action(payload)
             elif action == "window-messages":
                 result = manager.window_messages(payload)
                 if isinstance(result, tuple):
@@ -3147,15 +3883,15 @@ class Handler(BaseHTTPRequestHandler):
                 result = manager.manage_upstream(payload)
             elif action == "apply":
                 result = manager.apply(payload)
+            elif action == "workbench-data":
+                result = manager.data_action(payload)
             elif action == "restore":
                 result = manager.restore(payload)
             elif action == "test":
                 result = manager.record_node_test(payload) if payload.get("record") is True else manager.test_entry(payload)
             elif action == "node-display" and payload.get("operation") in ("order", "import"):
                 result = manager.update_node_display(payload)
-            elif action == "generate-agent-script":
-                result = manager.generate_agent_script(payload)
-            elif action == "agent-environment":
+            elif action == "agent-environment" and payload.get("operation") not in ("preview", "generate", "scan"):
                 result = manager.manage_agent_environment(payload)
             elif action == "node-credentials":
                 result = manager.node_credentials(payload)
@@ -3313,9 +4049,16 @@ def main():
         raise
     server.manager = manager
     server.diagnostics = manager.diagnostics = Diagnostics(manager.root, server.server_port)
+    try:
+        migrated = manager.migrate_terminal_records()
+        if migrated:
+            server.diagnostics.log(f"Converted {migrated} terminal records to direct launch")
+    except (OSError, ValueError, TypeError, KeyError, ManagerError) as exc:
+        server.diagnostics.log(f"Skipped terminal migration: {type(exc).__name__}")
     manager.reply_sync.diagnostics = server.diagnostics
     manager.agent_windows.history_observer = manager.reply_sync.schedule
-    if any(not row.get("closed") and any((row.get("work") or {}).get(k) for k in ("message", "quiet"))
+    manager.agent_windows.terminal_observer = manager.reply_sync.finish_terminal
+    if any(row.get("embeddedStarted") or not row.get("closed") and any((row.get("work") or {}).get(k) for k in ("message", "quiet"))
            for row in manager.agent_windows.managed.values()):
         manager.reply_sync.schedule()
     server.token = secrets.token_urlsafe(32)

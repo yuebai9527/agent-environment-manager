@@ -239,6 +239,14 @@ class Launcher:
             return subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT,
                                     cwd=ROOT, creationflags=NO_WINDOW)
 
+    def can_restart(self):
+        from workbench_safety import watchdog_clear
+        if watchdog_clear(self.args.root):
+            time.sleep(.4)
+            return watchdog_clear(self.args.root)
+        self.log("Restart deferred: active or unverified Agent task")
+        return False
+
     def supervise(self, child):
         started = time.monotonic()
         failures = 0
@@ -260,6 +268,9 @@ class Launcher:
             if failures >= 6 or (not healthy_once and time.monotonic() - started > 45):
                 self.log(f"Workbench PID {child.pid} starting independent recheck")
                 if not self.ready(child, confirm=True):
+                    if child.poll() is None and not self.can_restart():
+                        self.update(False, 5000, child)
+                        continue
                     if child.poll() is None:
                         self.log(f"Workbench PID {child.pid} recheck failed, restarting: {self.health_detail}")
                     break
@@ -286,12 +297,13 @@ class Launcher:
             except OSError as exc:
                 self.log(f"Workbench spawn failed: {exc}")
             else:
-                try:
-                    code = self.supervise(child)
-                finally:
-                    if child.poll() is None:
-                        child.terminate()
-                        child.wait(timeout=5)
+                while True:
+                    try:
+                        code = self.supervise(child)
+                        break
+                    except (OSError, subprocess.TimeoutExpired) as exc:
+                        self.log(f"Supervisor error, leaving backend running: {exc}")
+                        self.update(False, 3000)
                 if code == STOP_EXIT:
                     self.log("Workbench stopped by user")
                     return
@@ -301,6 +313,8 @@ class Launcher:
             self.log(f"Retrying workbench in {delay}s")
             self.update(False, delay * 1000)
             delay = min(60, delay * 2)
+            while not self.can_restart():
+                self.update(False, 5000)
 
 
 def main():

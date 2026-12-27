@@ -279,6 +279,11 @@
 .wt-unread { justify-self: end; min-width: 18px; padding: 1px 5px; border-radius: 12px; background: #215cc4; color: white; font-size: .72rem; text-align: center; }
 #wt-chat-header { gap: 9px; background: white; border-bottom: 1px solid #d3e1f1; padding: 10px 16px; font-size: .94rem; }
 #wt-chat-header:empty { display: none; }
+#wt-chat-header .wt-visit-terminal {
+  flex:none; display:inline-flex; align-items:center; gap:5px; color:#1755a0;
+  background:#e7f1ff; border:1px solid #bed5f6; border-radius:6px; padding:4px 8px; font-size:.8rem;
+}
+#wt-chat-header .wt-visit-terminal:hover { background:#d6e8ff; }
 #wt-chat-header .wt-logo { font-size: 24px; }
 :is(#wt-popup-state,#wt-chat-header,.wt-conversation) .environment-logo { width: 18px; height: 18px; object-fit: contain; flex: none; }
 #wt-chat-header .environment-logo { margin-left: auto; }

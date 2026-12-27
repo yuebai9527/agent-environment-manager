@@ -44,8 +44,9 @@ Set-Item Function:global:prompt -Value $proxyDeskPrompt
 Write-ProxyDeskWindowCheckpoint
 
 function Invoke-ProxyDeskSavedAgent {
-    param([string]$Name, [string[]]$Arguments, [string]$Directory)
-    if (-not $Arguments.Count) { return }
+    param([string]$Name, [string[]]$Arguments, [string]$Directory, [switch]$StartAgent)
+    if (-not $Arguments.Count -and -not $StartAgent) { return }
+    if (-not $Arguments) { $Arguments = @() }
     $command = switch ($Name) {
         'codex' { 'codex' }
         'claude' { 'claude' }
@@ -69,6 +70,11 @@ function Invoke-ProxyDeskSavedAgent {
     $previous = $global:ProxyDeskRunningSavedArguments
     try {
         $global:ProxyDeskRunningSavedArguments = $true
+        $executable = Get-Command -Name $command -ErrorAction Stop
+        if ($executable.Source -match '\.(cmd|bat)$' -and ($Arguments -match '[&|<>^()%!"\r\n]')) {
+            Write-Warning 'These arguments require a native executable or a PowerShell launcher.'
+            return
+        }
         & $command @Arguments
     } finally {
         $global:ProxyDeskRunningSavedArguments = $previous

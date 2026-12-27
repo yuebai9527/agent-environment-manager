@@ -8,7 +8,9 @@
     [switch]$VerifySocks,
     [ValidateSet('claude', 'codex', 'gemini', 'antigravity', 'antigravity-acp')][string]$AgentName,
     [string]$AgentHomeBase64,
-    [switch]$IsolateAgentLogin
+    [switch]$IsolateAgentLogin,
+    [switch]$NativeAgentLogin,
+    [string]$DeskLaunchBase64
 )
 
 # An interactive WT tab can inherit non-interactive defaults from the workbench launcher.
@@ -18,7 +20,29 @@ if ($env:WT_SESSION -and -not [Console]::IsInputRedirected -and -not [Console]::
     if (-not $env:COLORTERM) { $env:COLORTERM = 'truecolor' }
 }
 
-if ($env:PROXY_DESK_AGENT_WINDOW -match '^[0-9a-f]{32}$') {
+if ($DeskLaunchBase64) {
+    # Exports keep user text out of the CMD command line. Reject stale node/port bindings.
+    try {
+        $plan = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($DeskLaunchBase64)) | ConvertFrom-Json -ErrorAction Stop
+        $chain = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'chain-new.json') -Encoding UTF8 -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+        $outbound = @($chain.outbounds | Where-Object { $_.tag -eq $plan.nodeTag -and $_.protocol -eq 'socks' })
+        if ($outbound.Count -ne 1 -or $outbound[0].settings.servers[0].address -ne $plan.nodeHost -or
+            $outbound[0].settings.servers[0].port -ne $plan.nodePort) { throw 'Node changed. Export the record again.' }
+        foreach ($kind in 'socks','http') {
+            $port = if ($kind -eq 'socks') { $SocksPort } else { $HttpPort }
+            $local = @($chain.inbounds | Where-Object { $_.port -eq $port -and $_.protocol -eq $kind -and $_.listen -eq $ProxyHost })
+            $rules = @($chain.routing.rules | Where-Object { $_.inboundTag -contains $local[0].tag })
+            if ($local.Count -ne 1 -or $rules.Count -ne 1 -or $rules[0].outboundTag -ne $plan.nodeTag) { throw 'Port changed. Export the record again.' }
+        }
+        if (-not [IO.Directory]::Exists($plan.cwd)) { throw 'Working directory no longer exists.' }
+        $env:PROXY_DESK_AGENT_WINDOW_RESTORE = $plan | ConvertTo-Json -Compress
+        $env:PROXY_DESK_AGENT_WINDOW_STATE = $null
+        . (Join-Path $PSScriptRoot 'agent-window-session.ps1')
+    } catch {
+        Write-Host "Launch ERROR: $($_.Exception.Message)" -ForegroundColor Red
+        return
+    }
+} elseif ($env:PROXY_DESK_AGENT_WINDOW -match '^[0-9a-f]{32}$') {
     # Keep the initial title long enough for the workbench to identify this exact window.
     $windowMarker = "ProxyDesk-Agent-$($env:PROXY_DESK_AGENT_WINDOW)"
     try { $Host.UI.RawUI.WindowTitle = $windowMarker } catch {}
@@ -51,6 +75,7 @@ function Set-AgentHomeEnvironment {
     if (-not ($agentHomePath -match '^(?:[A-Za-z]:[\\/]|\\\\[^\\]+\\[^\\]+)') -or $agentHomePath -match '[\x00-\x1f<>"|?*]') {
         throw 'Agent configuration directory must be an absolute Windows path'
     }
+    if ($NativeAgentLogin -and -not [IO.Directory]::Exists($agentHomePath)) { throw 'Registered profile is missing.' }
     [System.IO.Directory]::CreateDirectory($agentHomePath) | Out-Null
     [Environment]::SetEnvironmentVariable($environmentName, $agentHomePath, 'Process')
     if ($IsolateLogin) { Initialize-AgentLoginIsolation -Name $Name -ProfilePath $agentHomePath }
@@ -233,7 +258,7 @@ try {
     Write-Host "IPIP 属地/运营商查询失败：$($_.Exception.Message)；出口 IP 已通过验证。" -ForegroundColor Yellow
 }
 
-if ($env:PROXY_DESK_AGENT_WINDOW_STATE -and $env:PROXY_DESK_REPLY_PYTHON -and
+if (-not $NativeAgentLogin -and $env:PROXY_DESK_AGENT_WINDOW_STATE -and $env:PROXY_DESK_REPLY_PYTHON -and
     $AgentName -in @('codex', 'claude', 'gemini', 'antigravity')) {
     $replyProfile = switch ($AgentName) {
         'codex' { $env:CODEX_HOME }
@@ -250,10 +275,10 @@ if ($env:PROXY_DESK_AGENT_WINDOW_STATE -and $env:PROXY_DESK_REPLY_PYTHON -and
     }
 }
 
-if ($resumeWindow.launchArgs.Count) {
-    if ($IsolateAgentLogin -or $AgentName -eq 'antigravity') {
+if ($resumeWindow.launchArgs.Count -or $resumeWindow.startAgent) {
+    if ($IsolateAgentLogin -or $NativeAgentLogin -or $AgentName -eq 'antigravity') {
         $agentDirectory = if ($resumeWindow.argumentCwd) { $resumeWindow.argumentCwd } else { $resumeWindow.cwd }
-        Invoke-ProxyDeskSavedAgent -Name $AgentName -Arguments $resumeWindow.launchArgs -Directory $agentDirectory
+        Invoke-ProxyDeskSavedAgent -Name $AgentName -Arguments $resumeWindow.launchArgs -Directory $agentDirectory -StartAgent:([bool]$resumeWindow.startAgent)
     } else {
         Write-Warning 'Saved launch arguments require an isolated Agent launcher.'
     }

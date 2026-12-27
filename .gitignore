@@ -30,6 +30,8 @@ __pycache__/
 venv/
 
 # Local tools and editor files
+/xray.exe
+/aem-install-*/
 .vscode/
 .idea/
 .mcp.json
